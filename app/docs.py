@@ -74,6 +74,10 @@ async def get_doc(user_id: int, doc_id: int) -> DocRow | None:
     return _row(await pool().fetchrow(f"select {_COLS} from documents where user_id=$1 and id=$2", user_id, doc_id))
 
 
+async def get_content(user_id: int, doc_id: int) -> str | None:
+    return await pool().fetchval("select content_text from documents where user_id=$1 and id=$2", user_id, doc_id)
+
+
 async def rename_doc(user_id: int, doc_id: int, title: str) -> None:
     await pool().execute("update documents set title=$3 where user_id=$1 and id=$2", user_id, doc_id, title)
 

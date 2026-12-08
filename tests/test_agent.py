@@ -139,7 +139,7 @@ async def test_history_limited_to_10_turns(users, fake_drive, monkeypatch):
     assert msgs[0]["role"] == "system"
     assert [m["content"] for m in msgs[1:]] == [f"m{i}" for i in range(2, 12)] + ["new"]
     assert {t["function"]["name"] for t in fake.sent[0]["tools"]} == {
-        "search_docs", "send_doc", "list_recent", "rename_doc", "delete_doc"}
+        "search_docs", "send_doc", "read_doc", "list_recent", "rename_doc", "delete_doc"}
 
 
 async def test_delete_confirmation_text_comes_from_code(users, fake_drive, monkeypatch):
@@ -172,3 +172,34 @@ async def test_doc_removed_in_drive_is_dropped_from_vault(users, fake_drive, mon
     assert chat.sent_files == []
     assert "no longer in" in json.loads(_tool_results(fake)[0])["error"]
     assert await docs.get_doc(a, d.id) is None
+
+
+async def test_read_doc_answers_and_attaches_doc(users, fake_drive, monkeypatch):
+    a, _ = users
+    d = await _doc(a, "Car Insurance", "x", content="Policy number P-99881 valid till 2027")
+    fake = _llm(monkeypatch, [[("search_docs", {"query": "insurance"})], [("read_doc", {"doc_id": d.id})],
+                              "Your policy number is P-99881."])
+    chat = FakeChat()
+    assert await agent.run_agent(a, "what's my car insurance policy number?", chat) == "Your policy number is P-99881."
+    read = json.loads(fake.sent[-1]["messages"][-1]["content"])  # the read_doc result
+    assert "P-99881" in read["text"] and read["title"] == "Car Insurance"
+    assert chat.sent_files == [("Car Insurance.pdf", b"bytes-of-drv-x", "application/pdf")]  # so the user can check
+
+
+async def test_read_then_sent_doc_not_sent_twice(users, fake_drive, monkeypatch):
+    a, _ = users
+    d = await _doc(a, "Car Insurance", "x")
+    _llm(monkeypatch, [[("read_doc", {"doc_id": d.id}), ("send_doc", {"doc_id": d.id})], "Here it is."])
+    chat = FakeChat()
+    await agent.run_agent(a, "q", chat)
+    assert len(chat.sent_files) == 1
+
+
+async def test_read_doc_scoped_to_user(users, fake_drive, monkeypatch):
+    a, b = users
+    theirs = await _doc(b, "Their Policy", "p", content="secret")
+    fake = _llm(monkeypatch, [[("read_doc", {"doc_id": theirs.id})], "nothing"])
+    chat = FakeChat()
+    await agent.run_agent(a, "q", chat)
+    assert json.loads(_tool_results(fake)[0]) == {"error": "not found"}
+    assert chat.sent_files == []
