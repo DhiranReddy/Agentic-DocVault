@@ -35,6 +35,7 @@ class DocMeta:
     issuer: str
     summary: str
     keywords: str
+    expires_on: date | None = None  # expiry date, or due date for bills
 
 
 def _shrink(img: Image.Image) -> bytes:
@@ -93,6 +94,7 @@ def _prompt(filename: str, caption: str | None, text: str) -> str:
  "doc_type": one of {sorted(DOC_TYPES)},
  "doc_date": the document's own date as YYYY-MM-DD (issue/bill/travel date) or null,
  "issuer": organisation or person that issued it, or "",
+ "expires_on": YYYY-MM-DD when it expires or must be renewed/paid (expiry, valid-until, payment due date), or null,
  "summary": one or two short lines on what it is,
  "keywords": space-separated words someone might search for it with, including synonyms}}
 
@@ -124,7 +126,7 @@ async def describe(data: bytes, mime: str, filename: str, caption: str | None) -
             raise ValueError(f"bad metadata: {j}")
         meta = DocMeta(mask_ids(str(j["title"]).strip()), j["doc_type"], _parse_date(j.get("doc_date")),
                        mask_ids(str(j.get("issuer") or "").strip()), mask_ids(str(j.get("summary") or "").strip()),
-                       mask_ids(str(j.get("keywords") or "").strip()))
+                       mask_ids(str(j.get("keywords") or "").strip()), _parse_date(j.get("expires_on")))
     except Exception:
         log.warning("metadata extraction failed for %s", filename, exc_info=True)
         meta = _fallback(filename, caption)

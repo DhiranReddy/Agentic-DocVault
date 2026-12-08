@@ -21,6 +21,7 @@ class Settings:
     whatsapp_app_secret: str = ""
     whatsapp_verify_token: str = ""
     whatsapp_display_number: str = ""
+    whatsapp_reminder_template: str = ""
     admin_telegram_chat_id: str = ""
     cron_secret: str = ""
     postmark_inbound_address: str = ""

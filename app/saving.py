@@ -34,7 +34,8 @@ async def save_incoming_file(user_id: int, msg: Incoming, chat: Chat) -> None:
             row = await docs.insert_doc(
                 user_id, drive_file_id=file_id, title=meta.title, mime=mime, size=len(data), sha256=sha,
                 doc_type=meta.doc_type, doc_date=meta.doc_date, issuer=meta.issuer, summary=meta.summary,
-                keywords=meta.keywords, content_text=content, source_channel=msg.channel)
+                keywords=meta.keywords, content_text=content, source_channel=msg.channel,
+                expires_on=meta.expires_on)
         except asyncpg.UniqueViolationError:  # same file raced in twice; keep the first
             try:
                 await drive.trash(user_id, file_id)

@@ -8,7 +8,7 @@ from app.channels import Incoming
 from app.extract import DocMeta
 from tests.fakes import FakeChat
 
-META = DocMeta("Electricity Bill", "bill", date(2026, 12, 5), "TSSPDCL", "Dec bill", "power")
+META = DocMeta("Electricity Bill", "bill", date(2026, 12, 5), "TSSPDCL", "Dec bill", "power", date(2026, 12, 20))
 
 
 @pytest.fixture
@@ -51,6 +51,7 @@ async def test_saves_and_confirms_after_upload_and_insert(db, user, fake_drive, 
     row = await db.fetchrow("select * from documents")
     assert row["drive_file_id"] == "drv1" and row["title"] == "Electricity Bill"
     assert row["content_text"] == "units consumed" and row["source_channel"] == "telegram"
+    assert row["expires_on"] == date(2026, 12, 20)
     assert fake_drive["uploads"] == ["2026-12 Electricity Bill - TSSPDCL.pdf"]
     assert chat.texts[-1] == "Saved: Electricity Bill"
 

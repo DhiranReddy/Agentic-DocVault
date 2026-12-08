@@ -61,3 +61,11 @@ class WhatsAppChat:
             r = await c.get(r.json()["url"], headers=self._auth)
             r.raise_for_status()
             return r.content
+
+    async def send_template(self, text: str) -> None:
+        """Outside the 24-hour window WhatsApp only delivers pre-approved templates. Ours has one body
+        variable, e.g. "Reminder from DocVault: {{1}}", named in WHATSAPP_REMINDER_TEMPLATE."""
+        async with httpx.AsyncClient(timeout=30) as c:
+            await self._send(c, {"type": "template", "template": {
+                "name": settings.whatsapp_reminder_template, "language": {"code": "en"},
+                "components": [{"type": "body", "parameters": [{"type": "text", "text": text}]}]}})

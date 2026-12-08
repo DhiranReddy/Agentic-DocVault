@@ -5,11 +5,12 @@ import secrets
 import time
 from collections import deque
 from contextlib import asynccontextmanager
+from datetime import date
 
 from fastapi import BackgroundTasks, FastAPI, Header, Query, Request, Response
 from fastapi.responses import PlainTextResponse
 
-from app import agent, alerts, auth, db, drive, saving
+from app import agent, alerts, auth, db, drive, reminders, saving
 from app.channels import Chat, Incoming, telegram, whatsapp
 from app.config import settings
 
@@ -26,6 +27,8 @@ WELCOME = ("Hi! I'm DocVault. I save your documents to your own Google Drive and
            "Connect here: {link}")
 CONNECTED = "Connected! Forward me any document to save it, or ask me for one you've saved."
 UNSUPPORTED = "I can save documents and photos. Send it as a file or a photo, or ask me for a document."
+REMINDERS_OFF = "Okay, no more reminders. Send /reminders on to turn them back on."
+REMINDERS_ON = "Reminders are on: I'll message you 30, 7 and 1 days before a document expires or a bill is due."
 UNLINKED_LIMIT = 5  # replies per minute to a chat that hasn't connected yet
 
 CHATS: dict[str, type] = {"telegram": telegram.TelegramChat, "whatsapp": whatsapp.WhatsAppChat}
@@ -84,6 +87,11 @@ async def handle(msg: Incoming, chat: Chat) -> None:
         if text == "/connect":
             link = await auth.create_link(msg.channel, msg.external_id)
             await chat.send_text(f"Connect or reconnect Google Drive here: {link}")
+            return
+        if text in ("/reminders off", "/reminders on"):
+            on = text.endswith("on")
+            await db.pool().execute("update users set reminders_enabled=$2 where id=$1", user_id, on)
+            await chat.send_text(REMINDERS_ON if on else REMINDERS_OFF)
             return
         if text == "/deleteaccount":
             await auth.delete_account(user_id)
@@ -156,3 +164,13 @@ async def whatsapp_webhook(request: Request, background: BackgroundTasks,
     for msg in whatsapp.parse(await request.json()):
         await _dispatch(msg, background)
     return {"ok": True}
+
+
+@app.post("/cron/daily")
+async def cron_daily(x_cron_secret: str | None = Header(None)):
+    """Call once a day from any scheduler (Render cron job, GitHub Actions, cron-job.org)."""
+    if not settings.cron_secret or not secrets.compare_digest(x_cron_secret or "", settings.cron_secret):
+        return Response(status_code=403)
+    sent = await reminders.run(date.today(), chat_for)
+    await auth.cleanup()
+    return {"reminders_sent": sent}

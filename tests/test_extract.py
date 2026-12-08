@@ -158,3 +158,9 @@ async def test_fallback_caption_masked(fake_llm):
     fake_llm(GOOD)
     meta, _ = await extract.describe(b"PK..", "application/msword", "id.docx", "aadhaar 2345 6789 0123")
     assert meta.summary == "aadhaar XXXX XXXX 0123"
+
+
+async def test_describe_reads_expiry(fake_llm):
+    fake_llm({**GOOD, "expires_on": "2027-01-07"})
+    meta, _ = await extract.describe(text_pdf("Passport"), "application/pdf", "p.pdf", None)
+    assert meta.expires_on == date(2027, 1, 7)

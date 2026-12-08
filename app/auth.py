@@ -96,8 +96,10 @@ def deep_link(channel: str, code: str) -> str:
 
 
 async def user_for_identity(channel: str, external_id: str) -> int | None:
+    """Also records the chat as active now (reminders go to the chat used most recently)."""
     return await pool().fetchval(
-        "select user_id from chat_identities where channel=$1 and external_id=$2", channel, external_id)
+        "update chat_identities set last_seen_at = now() where channel=$1 and external_id=$2 returning user_id",
+        channel, external_id)
 
 
 async def delete_account(user_id: int) -> None:

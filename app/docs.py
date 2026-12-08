@@ -3,7 +3,7 @@ from datetime import date
 
 from app.db import pool
 
-_COLS = "id, drive_file_id, title, mime, doc_type, doc_date, issuer, summary"
+_COLS = "id, drive_file_id, title, mime, doc_type, doc_date, issuer, summary, expires_on"
 
 
 @dataclass
@@ -16,6 +16,7 @@ class DocRow:
     doc_date: date | None
     issuer: str
     summary: str
+    expires_on: date | None = None
 
     def public(self) -> dict:
         return {
@@ -25,6 +26,7 @@ class DocRow:
             "doc_date": self.doc_date.isoformat() if self.doc_date else None,
             "issuer": self.issuer,
             "summary": self.summary,
+            "expires_on": self.expires_on.isoformat() if self.expires_on else None,
         }
 
 
@@ -37,13 +39,13 @@ async def find_by_hash(user_id: int, sha256: str) -> DocRow | None:
 
 
 async def insert_doc(user_id: int, *, drive_file_id, title, mime, size, sha256, doc_type, doc_date,
-                     issuer, summary, keywords, content_text, source_channel) -> DocRow:
+                     issuer, summary, keywords, content_text, source_channel, expires_on=None) -> DocRow:
     return _row(await pool().fetchrow(
         f"""insert into documents(user_id, drive_file_id, title, mime, size, sha256, doc_type, doc_date,
-                                  issuer, summary, keywords, content_text, source_channel)
-            values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) returning {_COLS}""",
+                                  issuer, summary, keywords, content_text, source_channel, expires_on)
+            values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) returning {_COLS}""",
         user_id, drive_file_id, title, mime, size, sha256, doc_type, doc_date,
-        issuer, summary, keywords, content_text, source_channel))
+        issuer, summary, keywords, content_text, source_channel, expires_on))
 
 
 async def search_docs(user_id: int, query: str, doc_type: str | None = None, date_from: date | None = None,
