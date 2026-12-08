@@ -32,6 +32,6 @@ async def _pool():
 
 @pytest.fixture
 async def db(_pool):
-    tables = await _pool.fetch("select tablename from pg_tables where schemaname='public'")
+    tables = await _pool.fetch("select tablename from pg_tables where schemaname='public' and tablename <> 'schema_migrations'")
     await _pool.execute("truncate " + ",".join(t["tablename"] for t in tables) + " restart identity cascade")
     return _pool
