@@ -1,0 +1,143 @@
+import json
+
+import pytest
+
+from app import agent, docs, drive, llm
+from tests.fakes import FakeChat, FakeLLM
+
+
+@pytest.fixture(autouse=True)
+def _clear_pending():
+    agent._pending_delete.clear()
+
+
+@pytest.fixture
+async def users(db):
+    a = await db.fetchval("insert into users(google_sub) values('a') returning id")
+    b = await db.fetchval("insert into users(google_sub) values('b') returning id")
+    return a, b
+
+
+async def _doc(u, title, sha, content="secret content text"):
+    return await docs.insert_doc(
+        u, drive_file_id=f"drv-{sha}", title=title, mime="application/pdf", size=1, sha256=sha, doc_type="bill",
+        doc_date=None, issuer="TSSPDCL", summary="Dec bill", keywords="", content_text=content,
+        source_channel="telegram")
+
+
+@pytest.fixture
+def fake_drive(monkeypatch):
+    state = {"trashed": [], "renamed": []}
+
+    async def download(u, file_id):
+        return b"bytes-of-" + file_id.encode()
+
+    async def trash(u, file_id):
+        state["trashed"].append(file_id)
+
+    async def rename(u, file_id, name):
+        state["renamed"].append((file_id, name))
+
+    monkeypatch.setattr(drive, "download", download)
+    monkeypatch.setattr(drive, "trash", trash)
+    monkeypatch.setattr(drive, "rename", rename)
+    return state
+
+
+def _llm(monkeypatch, replies, **kw):
+    fake = FakeLLM(replies, **kw)
+    monkeypatch.setattr(llm, "client", lambda: fake)
+    return fake
+
+
+def _tool_results(fake):
+    return [m["content"] for req in fake.sent for m in req["messages"] if m["role"] == "tool"]
+
+
+async def test_fetch_sends_matching_doc(users, fake_drive, monkeypatch):
+    a, _ = users
+    d = await _doc(a, "Electricity Bill", "x")
+    fake = _llm(monkeypatch, [[("search_docs", {"query": "electricity bill"})],
+                              [("send_doc", {"doc_id": d.id})], "Here's your bill"])
+    chat = FakeChat()
+    assert await agent.run_agent(a, "electricity bill", chat) == "Here's your bill"
+    assert chat.sent_files == [("Electricity Bill.pdf", b"bytes-of-drv-x", "application/pdf")]
+    assert json.loads(_tool_results(fake)[0])["results"][0]["title"] == "Electricity Bill"
+    assert await docs.recent_chat(a) == [("user", "electricity bill"), ("assistant", "Here's your bill")]
+
+
+async def test_tool_results_never_contain_content_text(users, fake_drive, monkeypatch):
+    a, _ = users
+    d = await _doc(a, "Electricity Bill", "x")
+    fake = _llm(monkeypatch, [[("search_docs", {"query": "bill"}), ("list_recent", {})], "ok"])
+    await agent.run_agent(a, "bill", FakeChat())
+    results = _tool_results(fake)
+    assert len(results) == 2
+    assert all("secret content text" not in r and "drv-x" not in r for r in results)
+
+
+async def test_cannot_touch_other_users_doc(users, fake_drive, monkeypatch):
+    a, b = users
+    theirs = await _doc(b, "Their Passport", "p")
+    fake = _llm(monkeypatch, [[("send_doc", {"doc_id": theirs.id}), ("rename_doc", {"doc_id": theirs.id, "new_title": "x"}),
+                               ("delete_doc", {"doc_id": theirs.id})], "done"])
+    chat = FakeChat()
+    await agent.run_agent(a, "send doc", chat)
+    assert chat.sent_files == []
+    assert all(json.loads(r) == {"error": "not found"} for r in _tool_results(fake))
+    assert fake_drive["renamed"] == [] and a not in agent._pending_delete
+
+
+async def test_delete_requires_yes(users, fake_drive, monkeypatch):
+    a, _ = users
+    d = await _doc(a, "Electricity Bill", "x")
+    fake = _llm(monkeypatch, [[("delete_doc", {"doc_id": d.id})], "Delete Electricity Bill? (yes/no)"])
+    assert await agent.run_agent(a, "delete my electricity bill", FakeChat()) == "Delete Electricity Bill? (yes/no)"
+    assert json.loads(_tool_results(fake)[0])["status"] == "confirmation_required"
+    assert await docs.get_doc(a, d.id) is not None
+    calls_before = len(fake.sent)
+    assert await agent.run_agent(a, " Yes ", FakeChat()) == "Deleted Electricity Bill."
+    assert len(fake.sent) == calls_before
+    assert await docs.get_doc(a, d.id) is None
+    assert fake_drive["trashed"] == ["drv-x"]
+
+
+async def test_delete_cancelled_by_other_text(users, fake_drive, monkeypatch):
+    a, _ = users
+    d = await _doc(a, "Electricity Bill", "x")
+    _llm(monkeypatch, [[("delete_doc", {"doc_id": d.id})], "Delete Electricity Bill? (yes/no)", "Okay, kept it."])
+    await agent.run_agent(a, "delete it", FakeChat())
+    await agent.run_agent(a, "no", FakeChat())
+    assert await docs.get_doc(a, d.id) is not None
+    assert fake_drive["trashed"] == []
+    assert a not in agent._pending_delete
+
+
+async def test_rename_updates_db_and_drive(users, fake_drive, monkeypatch):
+    a, _ = users
+    d = await _doc(a, "Electricity Bill", "x")
+    _llm(monkeypatch, [[("rename_doc", {"doc_id": d.id, "new_title": "Power Bill Dec"})], "Renamed."])
+    await agent.run_agent(a, "rename it to Power Bill Dec", FakeChat())
+    assert (await docs.get_doc(a, d.id)).title == "Power Bill Dec"
+    assert fake_drive["renamed"][0][0] == "drv-x"
+    assert fake_drive["renamed"][0][1].endswith(" Power Bill Dec - TSSPDCL.pdf")
+
+
+async def test_loop_capped_at_5_rounds(users, fake_drive, monkeypatch):
+    a, _ = users
+    fake = _llm(monkeypatch, [[("list_recent", {})]], repeat_last=True)
+    assert await agent.run_agent(a, "hm", FakeChat()) == "I couldn't finish that, try asking more specifically."
+    assert len(fake.sent) == 5
+
+
+async def test_history_limited_to_10_turns(users, fake_drive, monkeypatch):
+    a, _ = users
+    for i in range(12):
+        await docs.add_chat_message(a, "user" if i % 2 == 0 else "assistant", f"m{i}")
+    fake = _llm(monkeypatch, ["hi"])
+    await agent.run_agent(a, "new", FakeChat())
+    msgs = fake.sent[0]["messages"]
+    assert msgs[0]["role"] == "system"
+    assert [m["content"] for m in msgs[1:]] == [f"m{i}" for i in range(2, 12)] + ["new"]
+    assert {t["function"]["name"] for t in fake.sent[0]["tools"]} == {
+        "search_docs", "send_doc", "list_recent", "rename_doc", "delete_doc"}

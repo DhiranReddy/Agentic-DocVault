@@ -1,10 +1,10 @@
 from datetime import date
-from types import SimpleNamespace
 
 import pytest
 
 from app import extract, llm
 from app.extract import DocMeta
+from tests.fakes import FakeLLM
 from tests.pdfs import image_pdf, png, text_pdf
 
 GOOD = {"title": "Electricity Bill", "doc_type": "bill", "doc_date": "2026-12-05", "issuer": "TSSPDCL",
@@ -26,23 +26,8 @@ def fake_llm(monkeypatch):
     return install
 
 
-class FakeClient:
-    """Stands in for openai.AsyncOpenAI: records create() kwargs, returns canned replies."""
-
-    def __init__(self, replies):
-        self.replies, self.sent = list(replies), []
-        self.chat = self
-        self.completions = self
-
-    async def create(self, **kw):
-        self.sent.append(kw)
-        r = self.replies.pop(0)
-        return SimpleNamespace(choices=[SimpleNamespace(message=r if not isinstance(r, str)
-                                                        else SimpleNamespace(content=r, tool_calls=None))])
-
-
 async def test_json_call_parses_first_json_block(monkeypatch):
-    fc = FakeClient(['Sure! ```json\n{"title": "X", "n": {"a": 1}}\n``` done'])
+    fc = FakeLLM(['Sure! ```json\n{"title": "X", "n": {"a": 1}}\n``` done'])
     monkeypatch.setattr(llm, "client", lambda: fc)
     assert await llm.json_call("hi", images=[png()]) == {"title": "X", "n": {"a": 1}}
     sent = fc.sent[0]
@@ -53,7 +38,7 @@ async def test_json_call_parses_first_json_block(monkeypatch):
 
 
 async def test_json_call_without_json_raises(monkeypatch):
-    monkeypatch.setattr(llm, "client", lambda: FakeClient(["no json here"]))
+    monkeypatch.setattr(llm, "client", lambda: FakeLLM(["no json here"]))
     with pytest.raises(ValueError):
         await llm.json_call("hi")
 

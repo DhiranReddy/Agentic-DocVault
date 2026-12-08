@@ -1,0 +1,136 @@
+import json
+import logging
+import mimetypes
+import time
+from datetime import date
+
+from app import docs, drive, extract, llm
+from app.channels import Chat
+from app.config import settings
+from app.extract import DocMeta
+
+log = logging.getLogger(__name__)
+
+MAX_ROUNDS = 5
+HISTORY_TURNS = 10
+CAP_REPLY = "I couldn't finish that, try asking more specifically."
+YES = {"yes", "y", "haan", "ha"}
+DELETE_CONFIRM_SECONDS = 300
+
+# ponytail: in-memory; a restart just drops the pending delete, which is the safe direction
+_pending_delete: dict[int, tuple[int, float]] = {}  # user_id -> (doc_id, expires_at)
+
+SYSTEM = """You are DocVault, a chat assistant that finds the user's saved documents and sends them back.
+Rules:
+- Always call search_docs before saying a document isn't there. If a search is empty, retry with synonyms
+  (e.g. "rent agreement" -> "lease"), a broader query, or list_recent.
+- Exactly one clear match: call send_doc. Several plausible matches: reply with a short numbered list
+  (title and date) and ask which one.
+- Never invent documents. Only mention documents returned by tools.
+- delete_doc only asks for confirmation; when it returns confirmation_required, reply exactly
+  "Delete <title>? (yes/no)".
+- Keep replies short; this is a chat app. Today's date is {today}."""
+
+
+def _fn(name: str, desc: str, props: dict, required: list[str]) -> dict:
+    return {"type": "function", "function": {"name": name, "description": desc, "parameters": {
+        "type": "object", "properties": props, "required": required, "additionalProperties": False}}}
+
+
+_ID = {"doc_id": {"type": "integer"}}
+TOOLS = [
+    _fn("search_docs", "Search the user's saved documents.", {
+        "query": {"type": "string", "description": "words to search for"},
+        "doc_type": {"type": "string", "enum": sorted(extract.DOC_TYPES)},
+        "date_from": {"type": "string", "description": "YYYY-MM-DD"},
+        "date_to": {"type": "string", "description": "YYYY-MM-DD"}}, ["query"]),
+    _fn("send_doc", "Send a document file to the user in this chat.", _ID, ["doc_id"]),
+    _fn("list_recent", "List the most recently saved documents.",
+        {"limit": {"type": "integer", "minimum": 1, "maximum": 10}}, []),
+    _fn("rename_doc", "Rename a document.", {**_ID, "new_title": {"type": "string"}}, ["doc_id", "new_title"]),
+    _fn("delete_doc", "Start deleting a document; the user must confirm with yes.", _ID, ["doc_id"]),
+]
+
+
+def _date(v) -> date | None:
+    try:
+        return date.fromisoformat(v) if v else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _ext(mime: str | None) -> str:
+    return mimetypes.guess_extension(mime or "") or ""
+
+
+async def _run_tool(user_id: int, chat: Chat, name: str, raw_args: str) -> dict:
+    try:
+        args = json.loads(raw_args or "{}")
+    except json.JSONDecodeError:
+        return {"error": "arguments were not valid JSON"}
+    if name == "search_docs":
+        rows = await docs.search_docs(user_id, str(args.get("query", "")), args.get("doc_type") or None,
+                                      _date(args.get("date_from")), _date(args.get("date_to")))
+        return {"results": [r.public() for r in rows]}
+    if name == "list_recent":
+        limit = max(1, min(int(args.get("limit") or 5), 10))
+        return {"results": [r.public() for r in await docs.list_recent(user_id, limit)]}
+    if name not in {"send_doc", "rename_doc", "delete_doc"}:
+        return {"error": f"unknown tool {name}"}
+    try:
+        doc = await docs.get_doc(user_id, int(args.get("doc_id")))
+    except (TypeError, ValueError):
+        doc = None
+    if not doc:
+        return {"error": "not found"}
+    if name == "send_doc":
+        await chat.send_file(f"{doc.title}{_ext(doc.mime)}", await drive.download(user_id, doc.drive_file_id), doc.mime)
+        return {"status": "sent", "title": doc.title}
+    if name == "rename_doc":
+        title = str(args.get("new_title", "")).strip()
+        if not title:
+            return {"error": "new_title is empty"}
+        meta = DocMeta(title, doc.doc_type, doc.doc_date, doc.issuer, "", "")
+        await drive.rename(user_id, doc.drive_file_id, extract.drive_name(meta, _ext(doc.mime), date.today()))
+        await docs.rename_doc(user_id, doc.id, title)
+        return {"status": "renamed", "title": title}
+    _pending_delete[user_id] = (doc.id, time.time() + DELETE_CONFIRM_SECONDS)
+    return {"status": "confirmation_required", "title": doc.title}
+
+
+async def _confirmed_delete(user_id: int, doc_id: int) -> str:
+    doc = await docs.get_doc(user_id, doc_id)
+    if not doc:
+        return "That document is already gone."
+    await drive.trash(user_id, doc.drive_file_id)
+    await docs.delete_doc(user_id, doc.id)
+    return f"Deleted {doc.title}."
+
+
+async def _converse(user_id: int, text: str, chat: Chat) -> str:
+    history = await docs.recent_chat(user_id, HISTORY_TURNS)
+    messages = [{"role": "system", "content": SYSTEM.format(today=date.today().isoformat())}]
+    messages += [{"role": r, "content": c} for r, c in history] + [{"role": "user", "content": text}]
+    for _ in range(MAX_ROUNDS):
+        resp = await llm.client().chat.completions.create(model=settings.llm_model, messages=messages, tools=TOOLS)
+        m = resp.choices[0].message
+        if not m.tool_calls:
+            return (m.content or "").strip() or "Sorry, I didn't get that. Could you rephrase?"
+        messages.append({"role": "assistant", "content": m.content, "tool_calls": [
+            {"id": tc.id, "type": "function", "function": {"name": tc.function.name, "arguments": tc.function.arguments}}
+            for tc in m.tool_calls]})
+        for tc in m.tool_calls:
+            result = await _run_tool(user_id, chat, tc.function.name, tc.function.arguments)
+            messages.append({"role": "tool", "tool_call_id": tc.id, "content": json.dumps(result)})
+    return CAP_REPLY
+
+
+async def run_agent(user_id: int, text: str, chat: Chat) -> str:
+    pending = _pending_delete.pop(user_id, None)
+    if pending and pending[1] > time.time() and text.strip().lower() in YES:
+        reply = await _confirmed_delete(user_id, pending[0])
+    else:
+        reply = await _converse(user_id, text, chat)
+    await docs.add_chat_message(user_id, "user", text)
+    await docs.add_chat_message(user_id, "assistant", reply)
+    return reply
