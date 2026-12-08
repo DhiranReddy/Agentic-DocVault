@@ -110,3 +110,11 @@ async def test_unknown_type_saved_with_filename_only(db, user, fake_drive, monke
     assert (row["title"], row["doc_type"]) == ("Rent Agreement", "other")
     assert fake_drive["uploads"][0].endswith(" Rent Agreement.docx")
     assert chat.texts[-1] == "Saved: Rent Agreement"
+
+
+async def test_file_over_limit_after_download_refused(db, user, fake_drive, fake_describe, monkeypatch):
+    monkeypatch.setattr(saving, "MAX_FILE_BYTES", 10)
+    chat = FakeChat({"F": b"x" * 11})
+    await saving.save_incoming_file(user, _msg(), chat)
+    assert chat.texts == ["That file is over 20 MB, I can't take it yet."]
+    assert fake_drive["uploads"] == []

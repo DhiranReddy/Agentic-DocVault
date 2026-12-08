@@ -22,7 +22,8 @@ Copy `.env.example` to `.env` and fill it in. `.env` is git-ignored, so never co
 | `LLM_API_KEY` | [build.nvidia.com](https://build.nvidia.com) → Get API key |
 | `LLM_MODEL` | A catalog model that supports **tool calling** (the fetch agent) |
 | `LLM_VISION_MODEL` | A catalog model that accepts **images** (reads photos and scanned PDFs) |
-| `WHATSAPP_*` | Phase 2. Leave empty for now. |
+| `WHATSAPP_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID`, `WHATSAPP_APP_SECRET` | Phase 2: Meta developer app → WhatsApp → API Setup (a permanent token comes from a System User) |
+| `WHATSAPP_VERIFY_TOKEN` | Phase 2: any random string, entered again in Meta's webhook settings |
 
 ## 2. Google Cloud setup (one time)
 
@@ -65,6 +66,10 @@ curl "https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/setWebhook" \
 3. Check Google Drive: a `DocVault` folder should hold both, named like `2026-12 Electricity Bill - TSSPDCL.pdf`.
 4. Ask "electricity bill" and the file comes back. Try "rename it to Power Bill", then "delete it" → "yes".
 5. `/deleteaccount` removes everything DocVault stored. Your Drive files stay.
+
+## WhatsApp (phase 2)
+
+Once Meta approves your business verification: Meta app → WhatsApp → Configuration → Webhook URL `$PUBLIC_BASE_URL/webhooks/whatsapp`, verify token = `WHATSAPP_VERIFY_TOKEN`, subscribe to `messages`. A user who signs in with the same Google account on Telegram and WhatsApp sees the same documents in both.
 
 ## Tests
 

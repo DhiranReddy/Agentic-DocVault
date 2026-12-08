@@ -11,6 +11,9 @@ from app.channels import Chat, Incoming
 
 log = logging.getLogger(__name__)
 
+MAX_FILE_BYTES = 20 * 1024 * 1024
+TOO_BIG = "That file is over 20 MB, I can't take it yet."
+
 
 async def save_incoming_file(user_id: int, msg: Incoming, chat: Chat) -> None:
     mime = msg.mime or "application/octet-stream"
@@ -18,6 +21,9 @@ async def save_incoming_file(user_id: int, msg: Incoming, chat: Chat) -> None:
     ext = PurePath(filename).suffix or mimetypes.guess_extension(mime) or ""
     try:
         data = await chat.download(msg.file_ref)
+        if len(data) > MAX_FILE_BYTES:  # channels that don't report size up front (WhatsApp)
+            await chat.send_text(TOO_BIG)
+            return
         sha = hashlib.sha256(data).hexdigest()
         if existing := await docs.find_by_hash(user_id, sha):
             await chat.send_text(f"Already saved as {existing.title}")
