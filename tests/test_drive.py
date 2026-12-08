@@ -95,3 +95,18 @@ async def test_trash_sets_trashed_true_and_rename_sets_name(db):
     await drive.rename(u, "f1", "New.pdf")
     assert json.loads(route.calls[0].request.content) == {"trashed": True}
     assert json.loads(route.calls[1].request.content) == {"name": "New.pdf"}
+
+
+@respx.mock
+async def test_trashed_folder_replaced(db):
+    """Deleting the folder in Drive's UI only trashes it; files uploaded into it are trashed too."""
+    u = await _user(db)
+    await db.execute("update users set drive_folder_id='intrash' where id=$1", u)
+    respx.post(TOKEN).respond(json={"access_token": "a", "expires_in": 3600})
+    respx.post(FILES).respond(json={"id": "fold2"})
+    up = respx.post(UPLOAD).mock(side_effect=[httpx.Response(200, json={"id": "f1", "trashed": True}),
+                                              httpx.Response(200, json={"id": "f2", "trashed": False})])
+    assert await drive.upload(u, "a.pdf", b"x", "application/pdf") == "f2"
+    assert up.calls[0].request.url.params["fields"] == "id,trashed"
+    assert b'"parents": ["fold2"]' in up.calls[1].request.content
+    assert await db.fetchval("select drive_folder_id from users where id=$1", u) == "fold2"

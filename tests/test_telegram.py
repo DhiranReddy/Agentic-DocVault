@@ -182,13 +182,54 @@ async def test_delete_account(db, linked_user, monkeypatch):
     assert chat.texts == ["Done. Your DocVault account is deleted; your files are still in your Drive."]
 
 
-async def test_linked_notification_goes_to_channel(monkeypatch):
-    sent = []
+async def test_link_code_links_sending_chat(db):
+    uid = await db.fetchval("insert into users(google_sub) values('g') returning id")
+    code = await auth.create_link_code(uid)
+    chat = FakeChat()
+    await main.handle(_text(f"/start link_{code}"), chat)
+    assert await auth.user_for_identity("telegram", "42") == uid
+    assert chat.texts == [main.CONNECTED]
 
-    class Rec(FakeChat):
-        def __init__(self, ext):
-            super().__init__()
-            sent.append((ext, self))
-    monkeypatch.setitem(main.CHATS, "telegram", Rec)
-    await main.notify_linked("telegram", "42")
-    assert sent[0][0] == "42" and sent[0][1].texts[0].startswith("Connected!")
+
+async def test_phished_link_does_not_link_attacker(db, monkeypatch):
+    """Attacker gets a link for their chat (666) and tricks the victim into signing in with it."""
+    async def fake_exchange(code):
+        return {"access_token": "a", "refresh_token": "r", "scope": "openid email https://www.googleapis.com/auth/drive.file",
+                "id_token": "x." + __import__("base64").urlsafe_b64encode(b'{"sub":"victim"}').decode().rstrip("=") + ".s"}
+    monkeypatch.setattr(auth, "_exchange_code", fake_exchange)
+    attacker = Incoming("telegram", "666", "1", text="hi")
+    attacker_chat = FakeChat()
+    await main.handle(attacker, attacker_chat)
+    token = attacker_chat.texts[0].split("?t=")[1]
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://test") as c:
+        page = (await c.get("/auth/google/callback", params={"code": "c", "state": token})).text
+    assert await auth.user_for_identity("telegram", "666") is None
+    code = page.split("start=link_")[1].split('"')[0]
+    # the victim's own chat finishes the flow; the attacker's chat stays unlinked
+    await main.handle(_text(f"/start link_{code}"), FakeChat())
+    victim = await db.fetchval("select id from users where google_sub='victim'")
+    assert await auth.user_for_identity("telegram", "42") == victim
+    assert await auth.user_for_identity("telegram", "666") is None
+
+
+async def test_used_or_expired_code_gets_fresh_link(db):
+    uid = await db.fetchval("insert into users(google_sub) values('g') returning id")
+    code = await auth.create_link_code(uid)
+    await auth.redeem_link_code(code)
+    chat = FakeChat()
+    await main.handle(_text(f"link_{code}"), chat)
+    assert await auth.user_for_identity("telegram", "42") is None
+    assert chat.texts[0].startswith("That code expired or was already used. Connect here: https://docvault.test/")
+
+
+async def test_two_chat_apps_share_one_vault(db):
+    uid = await db.fetchval("insert into users(google_sub) values('g') returning id")
+    for channel, ext in [("telegram", "42"), ("whatsapp", "9199")]:
+        await main.handle(Incoming(channel, ext, "1", text=f"link_{await auth.create_link_code(uid)}"), FakeChat())
+    assert await auth.user_for_identity("telegram", "42") == uid == await auth.user_for_identity("whatsapp", "9199")
+
+
+def test_bot_token_not_logged():
+    import logging
+    # httpx logs full request URLs at INFO, and Telegram puts the bot token in the URL
+    assert logging.getLogger("httpx").level >= logging.WARNING  # set explicitly; root level differs under pytest

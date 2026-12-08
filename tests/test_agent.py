@@ -91,9 +91,8 @@ async def test_cannot_touch_other_users_doc(users, fake_drive, monkeypatch):
 async def test_delete_requires_yes(users, fake_drive, monkeypatch):
     a, _ = users
     d = await _doc(a, "Electricity Bill", "x")
-    fake = _llm(monkeypatch, [[("delete_doc", {"doc_id": d.id})], "Delete Electricity Bill? (yes/no)"])
+    fake = _llm(monkeypatch, [[("delete_doc", {"doc_id": d.id})]])
     assert await agent.run_agent(a, "delete my electricity bill", FakeChat()) == "Delete Electricity Bill? (yes/no)"
-    assert json.loads(_tool_results(fake)[0])["status"] == "confirmation_required"
     assert await docs.get_doc(a, d.id) is not None
     calls_before = len(fake.sent)
     assert await agent.run_agent(a, " Yes ", FakeChat()) == "Deleted Electricity Bill."
@@ -105,7 +104,7 @@ async def test_delete_requires_yes(users, fake_drive, monkeypatch):
 async def test_delete_cancelled_by_other_text(users, fake_drive, monkeypatch):
     a, _ = users
     d = await _doc(a, "Electricity Bill", "x")
-    _llm(monkeypatch, [[("delete_doc", {"doc_id": d.id})], "Delete Electricity Bill? (yes/no)", "Okay, kept it."])
+    _llm(monkeypatch, [[("delete_doc", {"doc_id": d.id})], "Okay, kept it."])
     await agent.run_agent(a, "delete it", FakeChat())
     await agent.run_agent(a, "no", FakeChat())
     assert await docs.get_doc(a, d.id) is not None
@@ -141,3 +140,12 @@ async def test_history_limited_to_10_turns(users, fake_drive, monkeypatch):
     assert [m["content"] for m in msgs[1:]] == [f"m{i}" for i in range(2, 12)] + ["new"]
     assert {t["function"]["name"] for t in fake.sent[0]["tools"]} == {
         "search_docs", "send_doc", "list_recent", "rename_doc", "delete_doc"}
+
+
+async def test_delete_confirmation_text_comes_from_code(users, fake_drive, monkeypatch):
+    a, _ = users
+    d = await _doc(a, "Electricity Bill", "x")
+    # the model would ask about something else; the question must still name the doc that "yes" deletes
+    fake = _llm(monkeypatch, [[("delete_doc", {"doc_id": d.id})], "Shall I also send your passport? (yes/no)"])
+    assert await agent.run_agent(a, "delete my bill", FakeChat()) == "Delete Electricity Bill? (yes/no)"
+    assert len(fake.sent) == 1

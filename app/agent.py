@@ -27,8 +27,7 @@ Rules:
 - Exactly one clear match: call send_doc. Several plausible matches: reply with a short numbered list
   (title and date) and ask which one.
 - Never invent documents. Only mention documents returned by tools.
-- delete_doc only asks for confirmation; when it returns confirmation_required, reply exactly
-  "Delete <title>? (yes/no)".
+- delete_doc doesn't delete by itself; the user is asked to confirm.
 - Keep replies short; this is a chat app. Today's date is {today}."""
 
 
@@ -122,6 +121,9 @@ async def _converse(user_id: int, text: str, chat: Chat) -> str:
         for tc in m.tool_calls:
             result = await _run_tool(user_id, chat, tc.function.name, tc.function.arguments)
             messages.append({"role": "tool", "tool_call_id": tc.id, "content": json.dumps(result)})
+        if result.get("status") == "confirmation_required":
+            # ask from code so the question always names the document that "yes" will delete
+            return f"Delete {result['title']}? (yes/no)"
     return CAP_REPLY
 
 

@@ -4,6 +4,8 @@ os.environ.setdefault("FERNET_KEY", "x3LL1Yk1ZcG6pYw5d6wq7yqgS5sKqk0E1o3qkU9r0nE
 os.environ.setdefault("PUBLIC_BASE_URL", "https://docvault.test")
 os.environ.setdefault("TELEGRAM_BOT_TOKEN", "TT")
 os.environ.setdefault("TELEGRAM_WEBHOOK_SECRET", "whsec")
+os.environ.setdefault("TELEGRAM_BOT_USERNAME", "DocVaultBot")
+os.environ.setdefault("WHATSAPP_DISPLAY_NUMBER", "919000000000")
 os.environ.setdefault("GOOGLE_CLIENT_ID", "gid")
 os.environ.setdefault("GOOGLE_CLIENT_SECRET", "gsecret")
 os.environ.setdefault("LLM_BASE_URL", "https://llm.test/v1")

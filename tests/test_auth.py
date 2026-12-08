@@ -1,5 +1,6 @@
 import base64
 import json
+import re
 from urllib.parse import parse_qs, urlparse
 
 import httpx
@@ -22,17 +23,6 @@ def client():
     app = FastAPI()
     app.include_router(auth.router)
     return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
-
-
-@pytest.fixture
-def linked(monkeypatch):
-    calls = []
-
-    async def fake(channel, external_id):
-        calls.append((channel, external_id))
-
-    monkeypatch.setattr(auth, "notify_linked", fake)
-    return calls
 
 
 def _token_from(link):
@@ -75,54 +65,87 @@ async def test_start_redirects_to_google_with_drive_file_scope(client):
     assert q["redirect_uri"] == ["https://docvault.test/auth/google/callback"]
 
 
+DRIVE = "openid email https://www.googleapis.com/auth/drive.file"
+
+
+def _token_response(sub="g1", refresh="r", scope=DRIVE):
+    body = {"access_token": "a", "id_token": _id_token(sub, "e@x"), "scope": scope}
+    if refresh:
+        body["refresh_token"] = refresh
+    return body
+
+
 @respx.mock
-async def test_callback_links_identity_and_stores_encrypted_token(db, client, linked):
-    respx.post(TOKEN_URL).respond(json={"access_token": "a", "refresh_token": "r", "id_token": _id_token("g1", "e@x")})
+async def test_callback_shows_code_and_links_nothing(db, client):
+    respx.post(TOKEN_URL).respond(json=_token_response())
     t = _token_from(await auth.create_link("telegram", "42"))
     r = await client.get("/auth/google/callback", params={"code": "c", "state": t})
     assert r.status_code == 200
-    assert "Connected" in r.text
-    uid = await auth.user_for_identity("telegram", "42")
-    assert uid is not None
-    enc = await db.fetchval("select drive_refresh_token_enc from users where id=$1", uid)
-    assert enc != "r" and auth.decrypt(enc) == "r"
-    assert linked == [("telegram", "42")]
+    m = re.search(r"https://t\.me/DocVaultBot\?start=link_([A-Za-z0-9_-]+)", r.text)
+    assert m, r.text
+    assert f"link_{m.group(1)}" in r.text.replace(m.group(0), "")  # code also shown to type by hand
+    # nothing is linked until a chat sends the code
+    assert await auth.user_for_identity("telegram", "42") is None
+    uid = await db.fetchval("select id from users where google_sub='g1'")
+    assert auth.decrypt(await db.fetchval("select drive_refresh_token_enc from users where id=$1", uid)) == "r"
+    assert await auth.redeem_link_code(m.group(1)) == uid
+    assert await auth.redeem_link_code(m.group(1)) is None  # single use
 
 
 @respx.mock
-async def test_second_channel_links_same_user(db, client, linked):
-    respx.post(TOKEN_URL).mock(side_effect=[
-        httpx.Response(200, json={"access_token": "a", "refresh_token": "r", "id_token": _id_token("g1", "e@x")}),
-        httpx.Response(200, json={"access_token": "a", "id_token": _id_token("g1", "e@x")}),
-    ])
-    for ch, ext in [("telegram", "42"), ("whatsapp", "9199")]:
-        t = _token_from(await auth.create_link(ch, ext))
+async def test_whatsapp_callback_uses_wa_me_link(db, client):
+    respx.post(TOKEN_URL).respond(json=_token_response())
+    t = _token_from(await auth.create_link("whatsapp", "9199"))
+    r = await client.get("/auth/google/callback", params={"code": "c", "state": t})
+    assert re.search(r"https://wa\.me/919000000000\?text=link_[A-Za-z0-9_-]+", r.text)
+
+
+@respx.mock
+async def test_reconsent_keeps_refresh_token(db, client):
+    respx.post(TOKEN_URL).mock(side_effect=[httpx.Response(200, json=_token_response()),
+                                            httpx.Response(200, json=_token_response(refresh=None))])
+    for _ in range(2):
+        t = _token_from(await auth.create_link("telegram", "42"))
         assert (await client.get("/auth/google/callback", params={"code": "c", "state": t})).status_code == 200
-    a = await auth.user_for_identity("telegram", "42")
-    assert a == await auth.user_for_identity("whatsapp", "9199")
-    # refresh token kept when Google omits it on re-consent
-    assert auth.decrypt(await db.fetchval("select drive_refresh_token_enc from users where id=$1", a)) == "r"
+    assert await db.fetchval("select count(*) from users") == 1
+    assert auth.decrypt(await db.fetchval("select drive_refresh_token_enc from users")) == "r"
 
 
 @respx.mock
-async def test_callback_bad_state_shows_error_and_links_nothing(db, client, linked):
+async def test_callback_without_drive_scope_refused(db, client):
+    respx.post(TOKEN_URL).respond(json=_token_response(scope="openid email"))
+    t = _token_from(await auth.create_link("telegram", "42"))
+    r = await client.get("/auth/google/callback", params={"code": "c", "state": t})
+    assert r.status_code == 400
+    assert "tick the Google Drive box" in r.text
+    assert await db.fetchval("select count(*) from link_codes") == 0
+
+
+async def test_expired_link_code_rejected(db):
+    uid = await db.fetchval("insert into users(google_sub) values('g') returning id")
+    code = await auth.create_link_code(uid)
+    await db.execute("update link_codes set expires_at = now() - interval '1 second'")
+    assert await auth.redeem_link_code(code) is None
+    assert await auth.redeem_link_code("nope") is None
+
+
+@respx.mock
+async def test_callback_bad_state_shows_error_and_links_nothing(db, client):
     token_route = respx.post(TOKEN_URL).respond(json={})
     r = await client.get("/auth/google/callback", params={"code": "c", "state": "bogus"})
     assert r.status_code == 400
     assert "This link expired, send any message to the bot for a new one." in r.text
     assert not token_route.called
-    assert linked == []
     assert await db.fetchval("select count(*) from chat_identities") == 0
 
 
 @respx.mock
-async def test_delete_account_revokes_and_removes_user(db, client, linked):
-    respx.post(TOKEN_URL).respond(json={"access_token": "a", "refresh_token": "r", "id_token": _id_token("g1", "e@x")})
+async def test_delete_account_revokes_and_removes_user(db):
     revoke = respx.post("https://oauth2.googleapis.com/revoke").respond(500)
-    t = _token_from(await auth.create_link("telegram", "42"))
-    await client.get("/auth/google/callback", params={"code": "c", "state": t})
-    uid = await auth.user_for_identity("telegram", "42")
+    uid = await db.fetchval("insert into users(google_sub, drive_refresh_token_enc) values('g', $1) returning id",
+                            auth.encrypt("r"))
+    await auth.link_identity("telegram", "42", uid)
     await auth.delete_account(uid)
-    assert revoke.called
+    assert revoke.calls[0].request.content == b"token=r"
     assert await auth.user_for_identity("telegram", "42") is None
     assert await db.fetchval("select count(*) from users") == 0

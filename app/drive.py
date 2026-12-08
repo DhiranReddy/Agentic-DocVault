@@ -74,13 +74,15 @@ async def _upload_into(user_id: int, folder: str, name: str, data: bytes, mime: 
     meta = json.dumps({"name": name, "parents": [folder]})
     body = (f"--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{meta}\r\n"
             f"--{boundary}\r\nContent-Type: {mime}\r\n\r\n").encode() + data + f"\r\n--{boundary}--".encode()
-    return await _request(user_id, "POST", UPLOAD, params={"uploadType": "multipart", "fields": "id"},
+    return await _request(user_id, "POST", UPLOAD, params={"uploadType": "multipart", "fields": "id,trashed"},
                           content=body, headers={"Content-Type": f"multipart/related; boundary={boundary}"})
 
 
 async def upload(user_id: int, name: str, data: bytes, mime: str) -> str:
     r = await _upload_into(user_id, await ensure_folder(user_id), name, data, mime)
-    if r.status_code == 404:  # user deleted the DocVault folder: make a new one and retry once
+    # 404: user deleted the DocVault folder. trashed: user put it in the trash, so this file is in the
+    # trash too and Drive would purge it in 30 days. Either way: make a new folder and upload again once.
+    if r.status_code == 404 or (r.status_code == 200 and r.json().get("trashed")):
         await pool().execute("update users set drive_folder_id=null where id=$1", user_id)
         r = await _upload_into(user_id, await ensure_folder(user_id), name, data, mime)
     r.raise_for_status()

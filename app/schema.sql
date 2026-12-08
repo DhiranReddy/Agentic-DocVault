@@ -22,6 +22,13 @@ create table if not exists link_tokens(
   expires_at timestamptz not null,
   used_at timestamptz);
 
+-- issued after Google sign-in; whichever chat sends it gets linked (binds sign-in to the user's own chat)
+create table if not exists link_codes(
+  code text primary key,
+  user_id bigint not null references users on delete cascade,
+  expires_at timestamptz not null,
+  used_at timestamptz);
+
 create table if not exists documents(
   id bigserial primary key,
   user_id bigint not null references users on delete cascade,

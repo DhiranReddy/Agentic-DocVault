@@ -1,11 +1,14 @@
+import asyncio
 import io
 import logging
 import re
+import threading
 from dataclasses import dataclass
 from datetime import date
 from pathlib import PurePath
 
 import pypdfium2 as pdfium
+from PIL import Image
 from pypdf import PdfReader
 
 from app import llm
@@ -18,6 +21,10 @@ IMAGE_MIMES = {"image/jpeg", "image/png", "image/webp"}
 MAX_PAGES_RENDERED = 3
 PROMPT_TEXT_CHARS = 12_000   # what the model reads
 STORED_TEXT_CHARS = 100_000  # what search indexes
+# NVIDIA's hosted vision models reject inline images over ~180k base64 chars (= ~135 KB raw)
+MAX_IMAGE_BYTES = 130_000
+_SHRINK_STEPS = [(1600, 80), (1600, 60), (1280, 60), (1024, 50), (800, 40)]
+_pdfium_lock = threading.Lock()  # pdfium is not thread-safe
 
 
 @dataclass
@@ -30,24 +37,37 @@ class DocMeta:
     keywords: str
 
 
+def _shrink(img: Image.Image) -> bytes:
+    img = img.convert("RGB")
+    for side, quality in _SHRINK_STEPS:
+        small = img.copy()
+        small.thumbnail((side, side))
+        buf = io.BytesIO()
+        small.save(buf, "JPEG", quality=quality)
+        if buf.tell() <= MAX_IMAGE_BYTES:
+            break
+    return buf.getvalue()
+
+
 def read_content(data: bytes, mime: str) -> tuple[str, list[bytes]]:
+    """Blocking (PDF parsing, rendering, image encoding): call it via asyncio.to_thread."""
     if mime == "application/pdf":
         try:
             text = "\n".join(p.extract_text() or "" for p in PdfReader(io.BytesIO(data)).pages).strip()
             if text:
                 return text, []
-            pdf = pdfium.PdfDocument(data)
-            images = []
-            for i in range(min(len(pdf), MAX_PAGES_RENDERED)):
-                buf = io.BytesIO()
-                pdf[i].render(scale=1.5).to_pil().save(buf, "PNG")
-                images.append(buf.getvalue())
-            return "", images
+            with _pdfium_lock:
+                pdf = pdfium.PdfDocument(data)
+                pages = [pdf[i].render(scale=1.5).to_pil() for i in range(min(len(pdf), MAX_PAGES_RENDERED))]
+            return "", [_shrink(p) for p in pages]
         except Exception:
             log.warning("unreadable PDF", exc_info=True)
             return "", []
     if mime in IMAGE_MIMES:
-        return "", [data]
+        try:
+            return "", [_shrink(Image.open(io.BytesIO(data)))]
+        except Exception:
+            log.warning("unreadable image", exc_info=True)
     return "", []
 
 
@@ -78,7 +98,7 @@ def _parse_date(v) -> date | None:
 
 
 async def describe(data: bytes, mime: str, filename: str, caption: str | None) -> tuple[DocMeta, str]:
-    text, images = read_content(data, mime)
+    text, images = await asyncio.to_thread(read_content, data, mime)
     if not text and not images:
         return _fallback(filename, caption), ""
     try:

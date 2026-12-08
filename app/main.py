@@ -14,6 +14,8 @@ from app.channels import Chat, Incoming, telegram, whatsapp
 from app.config import settings
 
 logging.basicConfig(level=logging.INFO)
+# httpx logs full URLs at INFO, and Telegram API URLs contain the bot token
+logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger(__name__)
 
 RATE_LIMIT, RATE_WINDOW = 30, 60.0
@@ -28,10 +30,6 @@ CHATS: dict[str, type] = {"telegram": telegram.TelegramChat, "whatsapp": whatsap
 
 def chat_for(channel: str, external_id: str) -> Chat:
     return CHATS[channel](external_id)
-
-
-async def notify_linked(channel: str, external_id: str) -> None:
-    await chat_for(channel, external_id).send_text(CONNECTED)
 
 
 # ponytail: per-process rate limit; move to Postgres/Redis if you run more than one instance
@@ -50,6 +48,15 @@ def _rate_limited(user_id: int) -> bool:
 
 async def handle(msg: Incoming, chat: Chat) -> None:
     try:
+        if msg.text and (m := auth.LINK_RE.match(msg.text.strip())):
+            user_id = await auth.redeem_link_code(m.group(1))
+            if user_id is None:
+                link = await auth.create_link(msg.channel, msg.external_id)
+                await chat.send_text(f"That code expired or was already used. Connect here: {link}")
+                return
+            await auth.link_identity(msg.channel, msg.external_id, user_id)
+            await chat.send_text(CONNECTED)
+            return
         user_id = await auth.user_for_identity(msg.channel, msg.external_id)
         if user_id is None:
             await chat.send_text(WELCOME.format(link=await auth.create_link(msg.channel, msg.external_id)))
@@ -95,7 +102,6 @@ async def _dispatch(msg: Incoming | None, background: BackgroundTasks) -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await db.init_pool(settings.database_url)
-    auth.notify_linked = notify_linked
     yield
     await db.pool().close()
 

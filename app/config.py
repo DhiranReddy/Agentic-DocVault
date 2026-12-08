@@ -7,6 +7,7 @@ class Settings:
     database_url: str = ""
     telegram_bot_token: str = ""
     telegram_webhook_secret: str = ""
+    telegram_bot_username: str = ""
     google_client_id: str = ""
     google_client_secret: str = ""
     public_base_url: str = ""
@@ -19,6 +20,7 @@ class Settings:
     whatsapp_phone_number_id: str = ""
     whatsapp_app_secret: str = ""
     whatsapp_verify_token: str = ""
+    whatsapp_display_number: str = ""
 
 
 settings = Settings(**{f.name: os.environ.get(f.name.upper(), "") for f in fields(Settings)})

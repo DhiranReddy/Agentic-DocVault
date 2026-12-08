@@ -53,11 +53,11 @@ def test_read_scanned_pdf_renders_max_3_pages():
     text, images = extract.read_content(image_pdf(5), "application/pdf")
     assert text == ""
     assert len(images) == 3
-    assert all(i.startswith(b"\x89PNG") for i in images)
+    assert all(i.startswith(b"\xff\xd8") and len(i) <= extract.MAX_IMAGE_BYTES for i in images)
 
 
 def test_read_image_and_unknown_and_broken():
-    assert extract.read_content(b"jpgbytes", "image/jpeg") == ("", [b"jpgbytes"])
+    assert extract.read_content(b"not really a jpeg", "image/jpeg") == ("", [])
     assert extract.read_content(b"PK..", "application/vnd.openxmlformats-officedocument.wordprocessingml.document") == ("", [])
     assert extract.read_content(b"not a pdf", "application/pdf") == ("", [])
 
@@ -106,3 +106,29 @@ def test_drive_name():
     assert extract.drive_name(bare, ".pdf", date(2026, 12, 8)) == "2026-12 Electricity Bill.pdf"
     odd = DocMeta('A/B: "C"?', "bill", None, "X|Y", "", "")
     assert extract.drive_name(odd, ".jpg", date(2026, 1, 2)) == "2026-01 AB C - XY.jpg"
+
+
+def test_big_photo_shrunk_for_vision_model():
+    """NVIDIA's hosted vision models reject inline images over ~180k base64 chars."""
+    import io
+    from PIL import Image
+    buf = io.BytesIO()
+    Image.effect_noise((3000, 4000), 64).convert("RGB").save(buf, "JPEG", quality=95)
+    assert len(buf.getvalue()) > 1_000_000
+    text, images = extract.read_content(buf.getvalue(), "image/jpeg")
+    assert len(images) == 1 and images[0].startswith(b"\xff\xd8")
+    assert len(images[0]) <= extract.MAX_IMAGE_BYTES
+    assert max(Image.open(io.BytesIO(images[0])).size) <= 1600
+
+
+async def test_describe_reads_files_off_the_event_loop(fake_llm, monkeypatch):
+    import threading
+    fake_llm(GOOD)
+    seen = []
+
+    def fake_read(data, mime):
+        seen.append(threading.current_thread() is threading.main_thread())
+        return "text", []
+    monkeypatch.setattr(extract, "read_content", fake_read)
+    await extract.describe(b"x", "application/pdf", "a.pdf", None)
+    assert seen == [False]

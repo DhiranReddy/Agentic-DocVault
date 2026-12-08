@@ -14,6 +14,7 @@ Copy `.env.example` to `.env` and fill it in. `.env` is git-ignored, so never co
 |---|---|
 | `DATABASE_URL` | Neon dashboard → Connection string, e.g. `postgresql://user:pass@ep-xxx.neon.tech/docvault?sslmode=require` |
 | `TELEGRAM_BOT_TOKEN` | Telegram → [@BotFather](https://t.me/BotFather) → `/newbot` |
+| `TELEGRAM_BOT_USERNAME` | Your bot's username without the @, e.g. `DocVaultBot` (from BotFather) |
 | `TELEGRAM_WEBHOOK_SECRET` | Any random string you make up: `python3 -c "import secrets; print(secrets.token_urlsafe(32))"` |
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | Google Cloud OAuth client, see step 2 |
 | `PUBLIC_BASE_URL` | The public https URL of this server, no trailing slash, e.g. `https://abc.trycloudflare.com` |
@@ -24,6 +25,7 @@ Copy `.env.example` to `.env` and fill it in. `.env` is git-ignored, so never co
 | `LLM_VISION_MODEL` | A catalog model that accepts **images** (reads photos and scanned PDFs) |
 | `WHATSAPP_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID`, `WHATSAPP_APP_SECRET` | Phase 2: Meta developer app → WhatsApp → API Setup (a permanent token comes from a System User) |
 | `WHATSAPP_VERIFY_TOKEN` | Phase 2: any random string, entered again in Meta's webhook settings |
+| `WHATSAPP_DISPLAY_NUMBER` | Phase 2: the bot's WhatsApp number, digits only with country code, e.g. `919876543210` |
 
 ## 2. Google Cloud setup (one time)
 
@@ -61,11 +63,12 @@ curl "https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/setWebhook" \
 
 ## 4. Try it
 
-1. Message your bot. It replies with a "Connect here" link. Sign in with Google.
-2. The bot says "Connected!". Forward it a PDF bill and a phone photo of a document.
-3. Check Google Drive: a `DocVault` folder should hold both, named like `2026-12 Electricity Bill - TSSPDCL.pdf`.
-4. Ask "electricity bill" and the file comes back. Try "rename it to Power Bill", then "delete it" → "yes".
-5. `/deleteaccount` removes everything DocVault stored. Your Drive files stay.
+1. Message your bot. It replies with a "Connect here" link. Sign in with Google and leave the Google Drive box ticked.
+2. The page says "Almost done". Tap **Finish in Telegram**, which sends a one-time code from your own chat, and the bot says "Connected!". (This step stops someone from forwarding you their sign-in link and getting your documents.)
+3. Forward it a PDF bill and a phone photo of a document.
+4. Check Google Drive: a `DocVault` folder should hold both, named like `2026-12 Electricity Bill - TSSPDCL.pdf`.
+5. Ask "electricity bill" and the file comes back. Try "rename it to Power Bill", then "delete it" → "yes".
+6. `/deleteaccount` removes everything DocVault stored. Your Drive files stay.
 
 ## WhatsApp (phase 2)
 

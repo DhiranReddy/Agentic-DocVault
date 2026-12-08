@@ -60,8 +60,8 @@ Each channel is one small adapter with four functions: parse incoming → `{chan
 ### Onboarding and linking
 
 1. An unknown chat identity messages the bot. The bot creates a one-time `link_token` (random, expires in 15 minutes, tied to `channel + external_id`) and replies with the sign-in link.
-2. The user signs in with Google and grants `drive.file`. The callback finds or creates the user by Google `sub`, stores the **encrypted** refresh token, and links the chat identity.
-3. Linking a second chat app uses the same flow. Signing in with the same Google account is what joins the two identities, so no pairing codes are needed.
+2. The user signs in with Google and grants `drive.file`. The callback refuses if the Drive box was left unticked. It finds or creates the user by Google `sub` and stores the **encrypted** refresh token. **It does not link the chat that asked for the link**, because a sign-in link can be forwarded to someone else (phishing: the attacker's chat would get the victim's documents). Instead the page shows a one-time code (15 minutes, single use) and a "Finish in Telegram/WhatsApp" deep link (`t.me/<bot>?start=link_<code>`, `wa.me/<number>?text=link_<code>`). Whichever chat sends the code gets linked, and the bot replies "Connected!". *(Changed after code review, 2026-12-08.)*
+3. Linking a second chat app uses the same flow. Signing in with the same Google account is what joins the two identities.
 4. Create a `DocVault` folder in the user's Drive on first upload and store its ID.
 
 ### Saving a doc
@@ -91,7 +91,7 @@ On every text message from a linked user:
   - `send_doc(doc_id)` → downloads from Drive and sends through the channel the user is chatting on
   - `list_recent(limit=5)`
   - `rename_doc(doc_id, new_title)` → renames in Drive and the DB
-  - `delete_doc(doc_id)` → moves the file to Drive trash and deletes the row. **The bot must ask "Delete <title>? (yes/no)" and get a yes in the next message before calling this.**
+  - `delete_doc(doc_id)` → moves the file to Drive trash and deletes the row. Calling it only arms a pending delete; code (not the model) replies "Delete <title>? (yes/no)" and a yes in the next message performs it.
 - Behaviour: one clear match → send it. Several → a numbered list. None → say so and suggest `list_recent`.
 - Loop cap: 5 tool rounds per message, then reply with what it has.
 - The agent loop is hand-written (about 30 lines) on the OpenAI-compatible Python SDK. `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL` and `LLM_VISION_MODEL` come from env, so switching provider is a config change.

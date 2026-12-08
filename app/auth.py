@@ -1,8 +1,8 @@
 import base64
 import json
 import logging
+import re
 import secrets
-from collections.abc import Awaitable, Callable
 from urllib.parse import urlencode
 
 import httpx
@@ -20,14 +20,11 @@ SCOPES = "openid email https://www.googleapis.com/auth/drive.file"
 TOKEN_URL = "https://oauth2.googleapis.com/token"
 REVOKE_URL = "https://oauth2.googleapis.com/revoke"
 EXPIRED_PAGE = "This link expired, send any message to the bot for a new one."
-
-
-async def _noop(channel: str, external_id: str) -> None:
-    pass
-
-
-# main.py replaces this to send "Connected" through the right channel
-notify_linked: Callable[[str, str], Awaitable[None]] = _noop
+DRIVE_SCOPE = "https://www.googleapis.com/auth/drive.file"
+NO_DRIVE_PAGE = ("DocVault needs access to Google Drive to save your documents. "
+                 "Please send any message to the bot for a new link, and tick the Google Drive box this time.")
+# "/start link_<code>" arrives from a Telegram deep link; plain "link_<code>" from WhatsApp or typed by hand
+LINK_RE = re.compile(r"^(?:/start\s+)?link_([A-Za-z0-9_-]{8,64})$")
 
 
 def _fernet() -> Fernet:
@@ -59,6 +56,32 @@ async def consume_link_token(token: str) -> tuple[str, str] | None:
         "update link_tokens set used_at = now() where token=$1 and used_at is null and expires_at > now() "
         "returning channel, external_id", token)
     return (r["channel"], r["external_id"]) if r else None
+
+
+async def create_link_code(user_id: int) -> str:
+    code = secrets.token_urlsafe(12)
+    await pool().execute(
+        "insert into link_codes(code, user_id, expires_at) values($1,$2, now() + interval '15 minutes')", code, user_id)
+    return code
+
+
+async def redeem_link_code(code: str) -> int | None:
+    return await pool().fetchval(
+        "update link_codes set used_at = now() where code=$1 and used_at is null and expires_at > now() "
+        "returning user_id", code)
+
+
+async def link_identity(channel: str, external_id: str, user_id: int) -> None:
+    await pool().execute(
+        """insert into chat_identities(channel, external_id, user_id) values($1,$2,$3)
+           on conflict (channel, external_id) do update set user_id = excluded.user_id""",
+        channel, external_id, user_id)
+
+
+def deep_link(channel: str, code: str) -> str:
+    if channel == "whatsapp":
+        return f"https://wa.me/{settings.whatsapp_display_number}?text=link_{code}"
+    return f"https://t.me/{settings.telegram_bot_username}?start=link_{code}"
 
 
 async def user_for_identity(channel: str, external_id: str) -> int | None:
@@ -97,13 +120,7 @@ async def google_start(t: str):
     return RedirectResponse(f"https://accounts.google.com/o/oauth2/v2/auth?{q}", status_code=307)
 
 
-@router.get("/auth/google/callback")
-async def google_callback(state: str, code: str | None = None, error: str | None = None):
-    ident = await consume_link_token(state)
-    if not ident:
-        return HTMLResponse(EXPIRED_PAGE, status_code=400)
-    if error or not code:
-        return HTMLResponse("Sign-in was cancelled. Send any message to the bot to try again.", status_code=400)
+async def _exchange_code(code: str) -> dict | None:
     async with httpx.AsyncClient(timeout=15) as c:
         r = await c.post(TOKEN_URL, data={
             "code": code,
@@ -114,8 +131,35 @@ async def google_callback(state: str, code: str | None = None, error: str | None
         })
     if r.status_code != 200:
         log.warning("google token exchange failed: %s", r.text)
+        return None
+    return r.json()
+
+
+def _finish_page(channel: str, code: str) -> str:
+    app_name = "WhatsApp" if channel == "whatsapp" else "Telegram"
+    link = deep_link(channel, code)
+    return f"""<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DocVault</title><body style="font-family:system-ui;max-width:28rem;margin:3rem auto;padding:0 1rem">
+<h2>Almost done</h2>
+<p>Tap the button to finish in your own {app_name} chat with DocVault.</p>
+<p><a href="{link}" style="display:inline-block;padding:.8rem 1.2rem;background:#2563eb;color:#fff;border-radius:.5rem;text-decoration:none">Finish in {app_name}</a></p>
+<p>If the button doesn't work, send this message to the DocVault bot yourself:<br><code>link_{code}</code></p>
+<p><b>Never send this code to anyone else.</b> Whoever sends it gets access to your documents. It expires in 15 minutes.</p>
+</body>"""
+
+
+@router.get("/auth/google/callback")
+async def google_callback(state: str, code: str | None = None, error: str | None = None):
+    ident = await consume_link_token(state)
+    if not ident:
+        return HTMLResponse(EXPIRED_PAGE, status_code=400)
+    if error or not code:
+        return HTMLResponse("Sign-in was cancelled. Send any message to the bot to try again.", status_code=400)
+    tok = await _exchange_code(code)
+    if tok is None:
         return HTMLResponse("Google sign-in failed. Send any message to the bot to try again.", status_code=400)
-    tok = r.json()
+    if DRIVE_SCOPE not in tok.get("scope", "").split():
+        return HTMLResponse(NO_DRIVE_PAGE, status_code=400)
     claims = _jwt_payload(tok["id_token"])
     refresh = tok.get("refresh_token")
     user_id = await pool().fetchval(
@@ -124,10 +168,6 @@ async def google_callback(state: str, code: str | None = None, error: str | None
              drive_refresh_token_enc = coalesce(excluded.drive_refresh_token_enc, users.drive_refresh_token_enc)
            returning id""",
         claims["sub"], claims.get("email"), encrypt(refresh) if refresh else None)
-    channel, external_id = ident
-    await pool().execute(
-        """insert into chat_identities(channel, external_id, user_id) values($1,$2,$3)
-           on conflict (channel, external_id) do update set user_id = excluded.user_id""",
-        channel, external_id, user_id)
-    await notify_linked(channel, external_id)
-    return HTMLResponse("Connected, go back to the chat.")
+    # Don't link the chat that asked for the sign-in link: a link can be forwarded to someone else
+    # (phishing). Link whichever chat sends back the one-time code shown only to the person who signed in.
+    return HTMLResponse(_finish_page(ident[0], await create_link_code(user_id)))
