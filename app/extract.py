@@ -1,0 +1,105 @@
+import io
+import logging
+import re
+from dataclasses import dataclass
+from datetime import date
+from pathlib import PurePath
+
+import pypdfium2 as pdfium
+from pypdf import PdfReader
+
+from app import llm
+from app.config import settings
+
+log = logging.getLogger(__name__)
+
+DOC_TYPES = {"bill", "id", "ticket", "certificate", "receipt", "contract", "medical", "other"}
+IMAGE_MIMES = {"image/jpeg", "image/png", "image/webp"}
+MAX_PAGES_RENDERED = 3
+PROMPT_TEXT_CHARS = 12_000   # what the model reads
+STORED_TEXT_CHARS = 100_000  # what search indexes
+
+
+@dataclass
+class DocMeta:
+    title: str
+    doc_type: str
+    doc_date: date | None
+    issuer: str
+    summary: str
+    keywords: str
+
+
+def read_content(data: bytes, mime: str) -> tuple[str, list[bytes]]:
+    if mime == "application/pdf":
+        try:
+            text = "\n".join(p.extract_text() or "" for p in PdfReader(io.BytesIO(data)).pages).strip()
+            if text:
+                return text, []
+            pdf = pdfium.PdfDocument(data)
+            images = []
+            for i in range(min(len(pdf), MAX_PAGES_RENDERED)):
+                buf = io.BytesIO()
+                pdf[i].render(scale=1.5).to_pil().save(buf, "PNG")
+                images.append(buf.getvalue())
+            return "", images
+        except Exception:
+            log.warning("unreadable PDF", exc_info=True)
+            return "", []
+    if mime in IMAGE_MIMES:
+        return "", [data]
+    return "", []
+
+
+def _prompt(filename: str, caption: str | None, text: str) -> str:
+    return f"""You are filing a personal document. Read it and answer with ONLY a JSON object:
+{{"title": short human title like "Electricity Bill" or "Passport",
+ "doc_type": one of {sorted(DOC_TYPES)},
+ "doc_date": the document's own date as YYYY-MM-DD (issue/bill/travel date) or null,
+ "issuer": organisation or person that issued it, or "",
+ "summary": one or two short lines on what it is,
+ "keywords": space-separated words someone might search for it with, including synonyms}}
+
+Original filename: {filename}
+Sender's caption: {caption or ""}
+Document text (may be empty if images are attached):
+{text[:PROMPT_TEXT_CHARS]}"""
+
+
+def _fallback(filename: str, caption: str | None) -> DocMeta:
+    return DocMeta(PurePath(filename).stem or "Document", "other", None, "", caption or "", "")
+
+
+def _parse_date(v) -> date | None:
+    try:
+        return date.fromisoformat(v) if v else None
+    except (TypeError, ValueError):
+        return None
+
+
+async def describe(data: bytes, mime: str, filename: str, caption: str | None) -> tuple[DocMeta, str]:
+    text, images = read_content(data, mime)
+    if not text and not images:
+        return _fallback(filename, caption), ""
+    try:
+        j = await llm.json_call(_prompt(filename, caption, text), images,
+                                settings.llm_vision_model if images else None)
+        if not str(j.get("title") or "").strip() or j.get("doc_type") not in DOC_TYPES:
+            raise ValueError(f"bad metadata: {j}")
+        meta = DocMeta(str(j["title"]).strip(), j["doc_type"], _parse_date(j.get("doc_date")),
+                       str(j.get("issuer") or "").strip(), str(j.get("summary") or "").strip(),
+                       str(j.get("keywords") or "").strip())
+    except Exception:
+        log.warning("metadata extraction failed for %s", filename, exc_info=True)
+        meta = _fallback(filename, caption)
+    return meta, text[:STORED_TEXT_CHARS]
+
+
+def _clean(s: str) -> str:
+    return re.sub(r'[/\\:*?"<>|]', "", s).strip()
+
+
+def drive_name(meta: DocMeta, ext: str, now: date) -> str:
+    when = (meta.doc_date or now).strftime("%Y-%m")
+    issuer = _clean(meta.issuer)
+    return f"{when} {_clean(meta.title)}" + (f" - {issuer}" if issuer else "") + ext
