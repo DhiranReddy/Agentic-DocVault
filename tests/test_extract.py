@@ -132,3 +132,29 @@ async def test_describe_reads_files_off_the_event_loop(fake_llm, monkeypatch):
     monkeypatch.setattr(extract, "read_content", fake_read)
     await extract.describe(b"x", "application/pdf", "a.pdf", None)
     assert seen == [False]
+
+
+@pytest.mark.parametrize("raw,masked", [
+    ("Aadhaar 2345 6789 0123 issued", "Aadhaar XXXX XXXX 0123 issued"),
+    ("aadhaar no 234567890123.", "aadhaar no XXXX XXXX 0123."),
+    ("PAN: ABCDE1234F", "PAN: XXXXXX234F"),
+    ("Passport No. K8765432", "Passport No. XXXX5432"),
+    ("Card 4111 1111 1111 1234 exp", "Card XXXX XXXX XXXX 1234 exp"),
+    ("Call 9876543210, bill 1,234.00, order 2026-12-05", "Call 9876543210, bill 1,234.00, order 2026-12-05"),
+])
+def test_mask_ids(raw, masked):
+    assert extract.mask_ids(raw) == masked
+
+
+async def test_describe_masks_ids_before_storage(fake_llm):
+    fake_llm({**GOOD, "title": "Aadhaar Card 2345 6789 0123", "doc_type": "id", "summary": "PAN ABCDE1234F holder"})
+    meta, content = await extract.describe(text_pdf("Aadhaar 2345 6789 0123"), "application/pdf", "a.pdf", None)
+    assert meta.title == "Aadhaar Card XXXX XXXX 0123"
+    assert meta.summary == "PAN XXXXXX234F holder"
+    assert "2345 6789" not in content and "XXXX XXXX 0123" in content
+
+
+async def test_fallback_caption_masked(fake_llm):
+    fake_llm(GOOD)
+    meta, _ = await extract.describe(b"PK..", "application/msword", "id.docx", "aadhaar 2345 6789 0123")
+    assert meta.summary == "aadhaar XXXX XXXX 0123"
