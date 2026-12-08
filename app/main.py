@@ -1,0 +1,117 @@
+import logging
+import secrets
+import time
+from collections import deque
+from contextlib import asynccontextmanager
+
+from fastapi import BackgroundTasks, FastAPI, Header, Request, Response
+
+from app import agent, auth, db, drive, saving
+from app.channels import Chat, Incoming, telegram
+from app.config import settings
+
+logging.basicConfig(level=logging.INFO)
+log = logging.getLogger(__name__)
+
+MAX_FILE_BYTES = 20 * 1024 * 1024
+RATE_LIMIT, RATE_WINDOW = 30, 60.0
+
+WELCOME = ("Hi! I'm DocVault. I save your documents to your own Google Drive and find them for you later. "
+           "I keep each doc's name, summary and text so I can search it; the files stay in your Drive. "
+           "Connect here: {link}")
+CONNECTED = "Connected! Forward me any document to save it, or ask me for one you've saved."
+
+CHATS: dict[str, type] = {"telegram": telegram.TelegramChat}
+
+
+def chat_for(channel: str, external_id: str) -> Chat:
+    return CHATS[channel](external_id)
+
+
+async def notify_linked(channel: str, external_id: str) -> None:
+    await chat_for(channel, external_id).send_text(CONNECTED)
+
+
+# ponytail: per-process rate limit; move to Postgres/Redis if you run more than one instance
+_hits: dict[int, deque] = {}
+
+
+def _rate_limited(user_id: int) -> bool:
+    now, q = time.monotonic(), _hits.setdefault(user_id, deque())
+    while q and q[0] <= now - RATE_WINDOW:
+        q.popleft()
+    if len(q) >= RATE_LIMIT:
+        return True
+    q.append(now)
+    return False
+
+
+async def handle(msg: Incoming, chat: Chat) -> None:
+    try:
+        user_id = await auth.user_for_identity(msg.channel, msg.external_id)
+        if user_id is None:
+            await chat.send_text(WELCOME.format(link=await auth.create_link(msg.channel, msg.external_id)))
+            return
+        if _rate_limited(user_id):
+            await chat.send_text("Slow down a little, try again in a minute.")
+            return
+        if msg.file_ref:
+            if (msg.file_size or 0) > MAX_FILE_BYTES:
+                await chat.send_text("That file is over 20 MB, I can't take it yet.")
+                return
+            await chat.send_text("Got it, saving…")
+            await saving.save_incoming_file(user_id, msg, chat)
+            return
+        text = (msg.text or "").strip()
+        if not text:
+            return
+        if text == "/deleteaccount":
+            await auth.delete_account(user_id)
+            await chat.send_text("Done. Your DocVault account is deleted; your files are still in your Drive.")
+            return
+        await chat.send_text(await agent.run_agent(user_id, text, chat))
+    except drive.DriveAuthError:
+        link = await auth.create_link(msg.channel, msg.external_id)
+        await chat.send_text(f"Your Drive got disconnected, reconnect here: {link}")
+    except Exception:
+        log.exception("handling %s update %s failed", msg.channel, msg.update_id)
+        await chat.send_text("Something went wrong on my side, please try again in a bit.")
+
+
+async def _first_time(msg: Incoming) -> bool:
+    """Channels retry webhooks; only the first delivery of an update gets processed."""
+    return await db.pool().fetchval(
+        "insert into processed_updates(channel, update_id) values($1,$2) on conflict do nothing returning true",
+        msg.channel, msg.update_id) is not None
+
+
+async def _dispatch(msg: Incoming | None, background: BackgroundTasks) -> None:
+    if msg and await _first_time(msg):
+        background.add_task(handle, msg, chat_for(msg.channel, msg.external_id))
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    await db.init_pool(settings.database_url)
+    auth.notify_linked = notify_linked
+    yield
+    await db.pool().close()
+
+
+app = FastAPI(lifespan=lifespan)
+app.include_router(auth.router)
+
+
+@app.get("/healthz")
+async def healthz():
+    return {"ok": True}
+
+
+@app.post("/webhooks/telegram")
+async def telegram_webhook(request: Request, background: BackgroundTasks,
+                           x_telegram_bot_api_secret_token: str | None = Header(None)):
+    secret = settings.telegram_webhook_secret
+    if not secret or not secrets.compare_digest(x_telegram_bot_api_secret_token or "", secret):
+        return Response(status_code=403)
+    await _dispatch(telegram.parse(await request.json()), background)
+    return {"ok": True}
