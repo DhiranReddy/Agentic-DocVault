@@ -43,16 +43,16 @@ def _redirect_uri() -> str:
     return f"{settings.public_base_url}/auth/google/callback"
 
 
-async def create_link(channel: str, external_id: str) -> str:
+async def create_link(channel: str, external_id: str, purpose: str = "link") -> str:
     # reuse a fresh unused link so repeated messages don't pile up tokens
     token = await pool().fetchval(
-        "select token from link_tokens where channel=$1 and external_id=$2 and used_at is null "
-        "and expires_at > now() + interval '5 minutes' order by expires_at desc limit 1", channel, external_id)
+        "select token from link_tokens where channel=$1 and external_id=$2 and purpose=$3 and used_at is null "
+        "and expires_at > now() + interval '5 minutes' order by expires_at desc limit 1", channel, external_id, purpose)
     if not token:
         token = secrets.token_urlsafe(24)
         await pool().execute(
-            "insert into link_tokens(token, channel, external_id, expires_at) "
-            "values($1,$2,$3, now() + interval '15 minutes')", token, channel, external_id)
+            "insert into link_tokens(token, channel, external_id, expires_at, purpose) "
+            "values($1,$2,$3, now() + interval '15 minutes', $4)", token, channel, external_id, purpose)
     return f"{settings.public_base_url}/auth/google/start?t={token}"
 
 
@@ -62,24 +62,26 @@ async def cleanup() -> None:
     await pool().execute("delete from processed_updates where seen_at < now() - interval '7 days'")
 
 
-async def consume_link_token(token: str) -> tuple[str, str] | None:
+async def consume_link_token(token: str) -> tuple[str, str, str] | None:
+    """Returns (channel, external_id, purpose)."""
     r = await pool().fetchrow(
         "update link_tokens set used_at = now() where token=$1 and used_at is null and expires_at > now() "
-        "returning channel, external_id", token)
-    return (r["channel"], r["external_id"]) if r else None
+        "returning channel, external_id, purpose", token)
+    return (r["channel"], r["external_id"], r["purpose"]) if r else None
 
 
-async def create_link_code(user_id: int) -> str:
+async def create_link_code(user_id: int, purpose: str = "link") -> str:
     code = secrets.token_urlsafe(12)
     await pool().execute(
-        "insert into link_codes(code, user_id, expires_at) values($1,$2, now() + interval '15 minutes')", code, user_id)
+        "insert into link_codes(code, user_id, expires_at, purpose) values($1,$2, now() + interval '15 minutes', $3)",
+        code, user_id, purpose)
     return code
 
 
-async def redeem_link_code(code: str) -> int | None:
+async def redeem_link_code(code: str, purpose: str = "link") -> int | None:
     return await pool().fetchval(
-        "update link_codes set used_at = now() where code=$1 and used_at is null and expires_at > now() "
-        "returning user_id", code)
+        "update link_codes set used_at = now() where code=$1 and purpose=$2 and used_at is null "
+        "and expires_at > now() returning user_id", code, purpose)
 
 
 async def link_identity(channel: str, external_id: str, user_id: int) -> None:
@@ -102,6 +104,20 @@ async def user_for_identity(channel: str, external_id: str) -> int | None:
         channel, external_id)
 
 
+async def latest_identity(user_id: int) -> tuple[str, str] | None:
+    r = await pool().fetchrow("select channel, external_id from chat_identities where user_id=$1 "
+                              "order by last_seen_at desc limit 1", user_id)
+    return (r["channel"], r["external_id"]) if r else None
+
+
+async def email_code(user_id: int, rotate: bool = False) -> str:
+    code = None if rotate else await pool().fetchval("select email_code from users where id=$1", user_id)
+    if not code:
+        code = secrets.token_hex(8)  # hex: some mail servers lowercase addresses
+        await pool().execute("update users set email_code=$2 where id=$1", user_id, code)
+    return code
+
+
 async def delete_account(user_id: int) -> None:
     enc = await pool().fetchval("select drive_refresh_token_enc from users where id=$1", user_id)
     if enc:
@@ -121,16 +137,18 @@ def _jwt_payload(token: str) -> dict:
 
 @router.get("/auth/google/start")
 async def google_start(t: str):
-    if not await pool().fetchval(
-            "select 1 from link_tokens where token=$1 and used_at is null and expires_at > now()", t):
+    purpose = await pool().fetchval(
+        "select purpose from link_tokens where token=$1 and used_at is null and expires_at > now()", t)
+    if not purpose:
         return HTMLResponse(EXPIRED_PAGE, status_code=400)
+    importing = purpose == "import"  # only needs a short-lived token for the picker, not a new refresh token
     q = urlencode({
         "client_id": settings.google_client_id,
         "redirect_uri": _redirect_uri(),
         "response_type": "code",
         "scope": SCOPES,
-        "access_type": "offline",
-        "prompt": "consent",
+        "access_type": "online" if importing else "offline",
+        "prompt": "select_account" if importing else "consent",
         "state": t,
     })
     return RedirectResponse(f"https://accounts.google.com/o/oauth2/v2/auth?{q}", status_code=307)
@@ -177,6 +195,9 @@ async def google_callback(state: str, code: str | None = None, error: str | None
     if DRIVE_SCOPE not in tok.get("scope", "").split():
         return HTMLResponse(NO_DRIVE_PAGE, status_code=400)
     claims = _jwt_payload(tok["id_token"])
+    channel, external_id, purpose = ident
+    if purpose == "import":
+        return await _import_page(channel, external_id, claims["sub"], tok["access_token"])
     refresh = tok.get("refresh_token")
     user_id = await pool().fetchval(
         """insert into users(google_sub, email, drive_refresh_token_enc) values($1,$2,$3)
@@ -186,4 +207,37 @@ async def google_callback(state: str, code: str | None = None, error: str | None
         claims["sub"], claims.get("email"), encrypt(refresh) if refresh else None)
     # Don't link the chat that asked for the sign-in link: a link can be forwarded to someone else
     # (phishing). Link whichever chat sends back the one-time code shown only to the person who signed in.
-    return HTMLResponse(_finish_page(ident[0], await create_link_code(user_id)))
+    return HTMLResponse(_finish_page(channel, await create_link_code(user_id)))
+
+
+async def _import_page(channel: str, external_id: str, google_sub: str, access_token: str) -> HTMLResponse:
+    user_id = await pool().fetchval(
+        "select u.id from users u join chat_identities c on c.user_id = u.id "
+        "where c.channel=$1 and c.external_id=$2 and u.google_sub=$3", channel, external_id, google_sub)
+    if user_id is None:  # signed in with a different Google account than the vault's (or a leaked link)
+        return HTMLResponse("Please sign in with the Google account that's connected to DocVault. "
+                            "Send /import to the bot to try again.", status_code=403)
+    code = await create_link_code(user_id, purpose="import")
+    return HTMLResponse(f"""<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DocVault import</title><body style="font-family:system-ui;max-width:32rem;margin:3rem auto;padding:0 1rem">
+<h2>Add files from your Google Drive</h2><p id="status">Opening the file picker…</p>
+<script>
+const CODE = "{code}";
+function picked(data) {{
+  if (data.action === google.picker.Action.CANCEL) {{ status("Cancelled. Send /import to the bot to try again."); return; }}
+  if (data.action !== google.picker.Action.PICKED) return;
+  const ids = data.docs.map(d => d.id);
+  fetch("/import/done", {{method: "POST", headers: {{"Content-Type": "application/json"}},
+                          body: JSON.stringify({{code: CODE, ids}})}})
+    .then(r => status(r.ok ? `Importing ${{ids.length}} file(s). I'll message you in the chat when it's done.`
+                            : "This page expired. Send /import to the bot for a new link."));
+}}
+function status(t) {{ document.getElementById("status").textContent = t; }}
+function start() {{
+  gapi.load("picker", () => new google.picker.PickerBuilder()
+    .addView(new google.picker.DocsView().setIncludeFolders(false).setSelectFolderEnabled(false))
+    .enableFeature(google.picker.Feature.MULTISELECT_ENABLED)
+    .setOAuthToken("{access_token}").setDeveloperKey("{settings.google_api_key}").setAppId("{settings.google_app_id}")
+    .setCallback(picked).build().setVisible(true));
+}}
+</script><script src="https://apis.google.com/js/api.js" onload="start()"></script></body>""")

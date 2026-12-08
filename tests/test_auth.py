@@ -41,7 +41,7 @@ async def test_create_link_points_at_start_route(db):
 
 async def test_consume_link_token_once(db):
     t = _token_from(await auth.create_link("telegram", "42"))
-    assert await auth.consume_link_token(t) == ("telegram", "42")
+    assert await auth.consume_link_token(t) == ("telegram", "42", "link")
     assert await auth.consume_link_token(t) is None
 
 

@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import hmac
 import logging
@@ -10,8 +11,8 @@ from datetime import date
 from fastapi import BackgroundTasks, FastAPI, Header, Query, Request, Response
 from fastapi.responses import PlainTextResponse
 
-from app import agent, alerts, auth, db, drive, reminders, saving
-from app.channels import Chat, Incoming, telegram, whatsapp
+from app import agent, alerts, auth, db, drive, importer, reminders, saving
+from app.channels import Chat, Incoming, email, telegram, whatsapp
 from app.config import settings
 
 logging.basicConfig(level=logging.INFO)
@@ -92,6 +93,15 @@ async def handle(msg: Incoming, chat: Chat) -> None:
             on = text.endswith("on")
             await db.pool().execute("update users set reminders_enabled=$2 where id=$1", user_id, on)
             await chat.send_text(REMINDERS_ON if on else REMINDERS_OFF)
+            return
+        if text == "/import":
+            link = await auth.create_link(msg.channel, msg.external_id, purpose="import")
+            await chat.send_text(f"Pick files already in your Google Drive to add to DocVault: {link}")
+            return
+        if text in ("/email", "/email new"):
+            addr = email.address(await auth.email_code(user_id, rotate=text.endswith("new")))
+            await chat.send_text(f"Forward documents to {addr} and I'll save the attachments. "
+                                 "Anyone with this address can add files to your vault; send /email new for a new one.")
             return
         if text == "/deleteaccount":
             await auth.delete_account(user_id)
@@ -174,3 +184,67 @@ async def cron_daily(x_cron_secret: str | None = Header(None)):
     sent = await reminders.run(date.today(), chat_for)
     await auth.cleanup()
     return {"reminders_sent": sent}
+
+
+def _basic_auth_ok(header: str | None) -> bool:
+    secret = settings.postmark_webhook_secret
+    if not secret or not header or not header.startswith("Basic "):
+        return False
+    try:
+        password = base64.b64decode(header[6:]).decode().partition(":")[2]
+    except ValueError:
+        return False
+    return secrets.compare_digest(password, secret)
+
+
+async def handle_email(user_id: int, payload: dict) -> None:
+    ident = await auth.latest_identity(user_id)
+    if not ident:
+        return
+    reply_to = chat_for(*ident)
+    try:
+        files = email.attachments(payload)
+        if not files:
+            await reply_to.send_text(f"Got your email \"{payload.get('Subject', '')}\" but it had no attachments to save.")
+            return
+        chat = email.EmailChat(reply_to, [data for _, _, data in files])
+        for i, (name, mime, data) in enumerate(files):
+            msg = Incoming(*ident, f"{payload.get('MessageID')}:{i}", file_ref=str(i), file_name=name, mime=mime,
+                           file_size=len(data), caption=payload.get("Subject"))
+            if len(data) > saving.MAX_FILE_BYTES:
+                await reply_to.send_text(f"{name}: {saving.TOO_BIG}")
+                continue
+            await saving.save_incoming_file(user_id, msg, chat)
+    except Exception:
+        log.exception("email for user %s failed", user_id)
+        await reply_to.send_text("Something went wrong saving your email's attachments, please try again.")
+
+
+@app.post("/webhooks/email")
+async def email_webhook(request: Request, background: BackgroundTasks, authorization: str | None = Header(None)):
+    """Postmark inbound webhook. Set its URL as https://postmark:<POSTMARK_WEBHOOK_SECRET>@<host>/webhooks/email"""
+    if not _basic_auth_ok(authorization):
+        return Response(status_code=403)
+    payload = await request.json()
+    user_id = await db.pool().fetchval(
+        "select id from users where email_code=$1", (payload.get("MailboxHash") or "").lower())
+    if user_id is not None and await _first_time(Incoming("email", "", str(payload.get("MessageID")))):
+        background.add_task(handle_email, user_id, payload)
+    return {"ok": True}
+
+
+MAX_IMPORT = 50
+
+
+@app.post("/import/done")
+async def import_done(request: Request, background: BackgroundTasks):
+    body = await request.json()
+    ids = body.get("ids")
+    if not isinstance(ids, list) or not all(isinstance(i, str) for i in ids) or not 0 < len(ids) <= MAX_IMPORT:
+        return Response(status_code=400)
+    user_id = await auth.redeem_link_code(str(body.get("code", "")), purpose="import")
+    ident = user_id and await auth.latest_identity(user_id)
+    if not ident:
+        return Response(status_code=400)
+    background.add_task(importer.import_files, user_id, ids, chat_for(*ident))
+    return {"ok": True}

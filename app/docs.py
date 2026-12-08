@@ -38,6 +38,11 @@ async def find_by_hash(user_id: int, sha256: str) -> DocRow | None:
     return _row(await pool().fetchrow(f"select {_COLS} from documents where user_id=$1 and sha256=$2", user_id, sha256))
 
 
+async def has_drive_file(user_id: int, drive_file_id: str) -> bool:
+    return bool(await pool().fetchval(
+        "select 1 from documents where user_id=$1 and drive_file_id=$2", user_id, drive_file_id))
+
+
 async def insert_doc(user_id: int, *, drive_file_id, title, mime, size, sha256, doc_type, doc_date,
                      issuer, summary, keywords, content_text, source_channel, expires_on=None) -> DocRow:
     return _row(await pool().fetchrow(

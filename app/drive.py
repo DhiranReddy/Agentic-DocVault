@@ -110,6 +110,11 @@ def _check(r, file_id: str):
     return r
 
 
+async def metadata(user_id: int, file_id: str) -> dict:
+    r = await _request(user_id, "GET", f"{FILES}/{file_id}", params={"fields": "name,mimeType,size,trashed"})
+    return _check(r, file_id).json()
+
+
 async def download(user_id: int, file_id: str) -> bytes:
     return _check(await _request(user_id, "GET", f"{FILES}/{file_id}", params={"alt": "media"}), file_id).content
 
