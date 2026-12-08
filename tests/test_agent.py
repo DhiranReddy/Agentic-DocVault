@@ -149,3 +149,26 @@ async def test_delete_confirmation_text_comes_from_code(users, fake_drive, monke
     fake = _llm(monkeypatch, [[("delete_doc", {"doc_id": d.id})], "Shall I also send your passport? (yes/no)"])
     assert await agent.run_agent(a, "delete my bill", FakeChat()) == "Delete Electricity Bill? (yes/no)"
     assert len(fake.sent) == 1
+
+
+async def test_yes_with_punctuation_confirms_delete(users, fake_drive, monkeypatch):
+    a, _ = users
+    d = await _doc(a, "Electricity Bill", "x")
+    _llm(monkeypatch, [[("delete_doc", {"doc_id": d.id})]])
+    await agent.run_agent(a, "delete it", FakeChat())
+    assert await agent.run_agent(a, "Yes!", FakeChat()) == "Deleted Electricity Bill."
+
+
+async def test_doc_removed_in_drive_is_dropped_from_vault(users, fake_drive, monkeypatch):
+    a, _ = users
+    d = await _doc(a, "Electricity Bill", "x")
+
+    async def gone(u, file_id):
+        raise drive.DriveFileGone(file_id)
+    monkeypatch.setattr(drive, "download", gone)
+    fake = _llm(monkeypatch, [[("send_doc", {"doc_id": d.id})], "It's gone"])
+    chat = FakeChat()
+    await agent.run_agent(a, "bill", chat)
+    assert chat.sent_files == []
+    assert "no longer in" in json.loads(_tool_results(fake)[0])["error"]
+    assert await docs.get_doc(a, d.id) is None

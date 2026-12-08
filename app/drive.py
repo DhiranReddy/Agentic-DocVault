@@ -1,3 +1,4 @@
+import asyncio
 import json
 import secrets
 import time
@@ -19,6 +20,14 @@ _tokens: dict[int, tuple[str, float]] = {}
 
 class DriveAuthError(Exception):
     """The user's Google refresh token is missing, revoked or expired."""
+
+
+class DriveFileGone(Exception):
+    """The file was deleted from the user's Drive outside DocVault."""
+
+
+# ponytail: per-process locks; with several instances add a conditional update on drive_folder_id
+_folder_locks: dict[int, asyncio.Lock] = {}
 
 
 async def access_token(user_id: int, force: bool = False) -> str:
@@ -58,6 +67,11 @@ async def _request(user_id: int, method: str, url: str, **kw) -> httpx.Response:
 
 
 async def ensure_folder(user_id: int) -> str:
+    async with _folder_locks.setdefault(user_id, asyncio.Lock()):  # an album's first files arrive together
+        return await _ensure_folder(user_id)
+
+
+async def _ensure_folder(user_id: int) -> str:
     folder = await pool().fetchval("select drive_folder_id from users where id=$1", user_id)
     if folder:
         return folder
@@ -89,15 +103,23 @@ async def upload(user_id: int, name: str, data: bytes, mime: str) -> str:
     return r.json()["id"]
 
 
-async def download(user_id: int, file_id: str) -> bytes:
-    r = await _request(user_id, "GET", f"{FILES}/{file_id}", params={"alt": "media"})
+def _check(r, file_id: str):
+    if r.status_code == 404:
+        raise DriveFileGone(file_id)
     r.raise_for_status()
-    return r.content
+    return r
+
+
+async def download(user_id: int, file_id: str) -> bytes:
+    return _check(await _request(user_id, "GET", f"{FILES}/{file_id}", params={"alt": "media"}), file_id).content
 
 
 async def rename(user_id: int, file_id: str, name: str) -> None:
-    (await _request(user_id, "PATCH", f"{FILES}/{file_id}", json={"name": name})).raise_for_status()
+    _check(await _request(user_id, "PATCH", f"{FILES}/{file_id}", json={"name": name}), file_id)
 
 
 async def trash(user_id: int, file_id: str) -> None:
-    (await _request(user_id, "PATCH", f"{FILES}/{file_id}", json={"trashed": True})).raise_for_status()
+    try:
+        _check(await _request(user_id, "PATCH", f"{FILES}/{file_id}", json={"trashed": True}), file_id)
+    except DriveFileGone:
+        pass  # already gone is as good as trashed

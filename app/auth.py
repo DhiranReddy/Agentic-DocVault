@@ -19,10 +19,10 @@ router = APIRouter()
 SCOPES = "openid email https://www.googleapis.com/auth/drive.file"
 TOKEN_URL = "https://oauth2.googleapis.com/token"
 REVOKE_URL = "https://oauth2.googleapis.com/revoke"
-EXPIRED_PAGE = "This link expired, send any message to the bot for a new one."
+EXPIRED_PAGE = "This link expired. Send /connect to the bot for a new one."
 DRIVE_SCOPE = "https://www.googleapis.com/auth/drive.file"
 NO_DRIVE_PAGE = ("DocVault needs access to Google Drive to save your documents. "
-                 "Please send any message to the bot for a new link, and tick the Google Drive box this time.")
+                 "Please send /connect to the bot for a new link, and tick the Google Drive box this time.")
 # "/start link_<code>" arrives from a Telegram deep link; plain "link_<code>" from WhatsApp or typed by hand
 LINK_RE = re.compile(r"^(?:/start\s+)?link_([A-Za-z0-9_-]{8,64})$")
 
@@ -44,11 +44,22 @@ def _redirect_uri() -> str:
 
 
 async def create_link(channel: str, external_id: str) -> str:
-    token = secrets.token_urlsafe(24)
-    await pool().execute(
-        "insert into link_tokens(token, channel, external_id, expires_at) "
-        "values($1,$2,$3, now() + interval '15 minutes')", token, channel, external_id)
+    # reuse a fresh unused link so repeated messages don't pile up tokens
+    token = await pool().fetchval(
+        "select token from link_tokens where channel=$1 and external_id=$2 and used_at is null "
+        "and expires_at > now() + interval '5 minutes' order by expires_at desc limit 1", channel, external_id)
+    if not token:
+        token = secrets.token_urlsafe(24)
+        await pool().execute(
+            "insert into link_tokens(token, channel, external_id, expires_at) "
+            "values($1,$2,$3, now() + interval '15 minutes')", token, channel, external_id)
     return f"{settings.public_base_url}/auth/google/start?t={token}"
+
+
+async def cleanup() -> None:
+    await pool().execute("delete from link_tokens where expires_at < now() - interval '1 day'")
+    await pool().execute("delete from link_codes where expires_at < now() - interval '1 day'")
+    await pool().execute("delete from processed_updates where seen_at < now() - interval '7 days'")
 
 
 async def consume_link_token(token: str) -> tuple[str, str] | None:
@@ -108,6 +119,9 @@ def _jwt_payload(token: str) -> dict:
 
 @router.get("/auth/google/start")
 async def google_start(t: str):
+    if not await pool().fetchval(
+            "select 1 from link_tokens where token=$1 and used_at is null and expires_at > now()", t):
+        return HTMLResponse(EXPIRED_PAGE, status_code=400)
     q = urlencode({
         "client_id": settings.google_client_id,
         "redirect_uri": _redirect_uri(),
@@ -154,10 +168,10 @@ async def google_callback(state: str, code: str | None = None, error: str | None
     if not ident:
         return HTMLResponse(EXPIRED_PAGE, status_code=400)
     if error or not code:
-        return HTMLResponse("Sign-in was cancelled. Send any message to the bot to try again.", status_code=400)
+        return HTMLResponse("Sign-in was cancelled. Send /connect to the bot to try again.", status_code=400)
     tok = await _exchange_code(code)
     if tok is None:
-        return HTMLResponse("Google sign-in failed. Send any message to the bot to try again.", status_code=400)
+        return HTMLResponse("Google sign-in failed. Send /connect to the bot to try again.", status_code=400)
     if DRIVE_SCOPE not in tok.get("scope", "").split():
         return HTMLResponse(NO_DRIVE_PAGE, status_code=400)
     claims = _jwt_payload(tok["id_token"])

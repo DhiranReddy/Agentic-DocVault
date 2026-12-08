@@ -110,3 +110,31 @@ async def test_trashed_folder_replaced(db):
     assert up.calls[0].request.url.params["fields"] == "id,trashed"
     assert b'"parents": ["fold2"]' in up.calls[1].request.content
     assert await db.fetchval("select drive_folder_id from users where id=$1", u) == "fold2"
+
+
+@respx.mock
+async def test_concurrent_first_uploads_create_one_folder(db):
+    import asyncio
+    u = await _user(db)
+    respx.post(TOKEN).respond(json={"access_token": "a", "expires_in": 3600})
+    ids = iter(["fold1", "fold2"])
+
+    async def slow_create(request):
+        await asyncio.sleep(0.05)  # both uploads are mid-flight before either stores its folder
+        return httpx.Response(200, json={"id": next(ids)})
+    folder = respx.post(FILES).mock(side_effect=slow_create)
+    assert await asyncio.gather(drive.ensure_folder(u), drive.ensure_folder(u)) == ["fold1", "fold1"]
+    assert folder.call_count == 1
+
+
+@respx.mock
+async def test_file_gone_from_drive(db):
+    u = await _user(db)
+    respx.post(TOKEN).respond(json={"access_token": "a", "expires_in": 3600})
+    respx.get(f"{FILES}/f1").respond(404)
+    respx.patch(f"{FILES}/f1").respond(404)
+    with pytest.raises(drive.DriveFileGone):
+        await drive.download(u, "f1")
+    with pytest.raises(drive.DriveFileGone):
+        await drive.rename(u, "f1", "x.pdf")
+    await drive.trash(u, "f1")  # already gone counts as trashed

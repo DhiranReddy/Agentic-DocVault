@@ -36,7 +36,10 @@ async def save_incoming_file(user_id: int, msg: Incoming, chat: Chat) -> None:
                 doc_type=meta.doc_type, doc_date=meta.doc_date, issuer=meta.issuer, summary=meta.summary,
                 keywords=meta.keywords, content_text=content, source_channel=msg.channel)
         except asyncpg.UniqueViolationError:  # same file raced in twice; keep the first
-            await drive.trash(user_id, file_id)
+            try:
+                await drive.trash(user_id, file_id)
+            except Exception:
+                log.warning("couldn't trash duplicate upload %s", file_id, exc_info=True)
             existing = await docs.find_by_hash(user_id, sha)
             await chat.send_text(f"Already saved as {existing.title if existing else meta.title}")
             return

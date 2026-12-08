@@ -52,14 +52,15 @@ async def test_consume_expired_or_used_token_returns_none(db):
     assert await auth.consume_link_token("unknown") is None
 
 
-async def test_start_redirects_to_google_with_drive_file_scope(client):
-    r = await client.get("/auth/google/start", params={"t": "X"})
+async def test_start_redirects_to_google_with_drive_file_scope(db, client):
+    X = _token_from(await auth.create_link("telegram", "42"))
+    r = await client.get("/auth/google/start", params={"t": X})
     assert r.status_code == 307
     loc = urlparse(r.headers["location"])
     q = parse_qs(loc.query)
     assert loc.netloc == "accounts.google.com"
     assert q["scope"] == ["openid email https://www.googleapis.com/auth/drive.file"]
-    assert q["state"] == ["X"]
+    assert q["state"] == [X]
     assert q["access_type"] == ["offline"]
     assert q["prompt"] == ["consent"]
     assert q["redirect_uri"] == ["https://docvault.test/auth/google/callback"]
@@ -134,7 +135,7 @@ async def test_callback_bad_state_shows_error_and_links_nothing(db, client):
     token_route = respx.post(TOKEN_URL).respond(json={})
     r = await client.get("/auth/google/callback", params={"code": "c", "state": "bogus"})
     assert r.status_code == 400
-    assert "This link expired, send any message to the bot for a new one." in r.text
+    assert "This link expired. Send /connect to the bot for a new one." in r.text
     assert not token_route.called
     assert await db.fetchval("select count(*) from chat_identities") == 0
 
@@ -149,3 +150,25 @@ async def test_delete_account_revokes_and_removes_user(db):
     assert revoke.calls[0].request.content == b"token=r"
     assert await auth.user_for_identity("telegram", "42") is None
     assert await db.fetchval("select count(*) from users") == 0
+
+
+async def test_start_with_expired_link_shows_error_before_google(db, client):
+    t = _token_from(await auth.create_link("telegram", "42"))
+    await db.execute("update link_tokens set expires_at = now() - interval '1 second'")
+    r = await client.get("/auth/google/start", params={"t": t})
+    assert r.status_code == 400
+    assert "Send /connect to the bot" in r.text
+
+
+async def test_cleanup_removes_stale_rows(db):
+    uid = await db.fetchval("insert into users(google_sub) values('g') returning id")
+    await auth.create_link("telegram", "1")
+    await auth.create_link_code(uid)
+    await db.execute("insert into processed_updates(channel, update_id) values('telegram','old'),('telegram','new')")
+    await db.execute("update link_tokens set expires_at = now() - interval '2 days'")
+    await db.execute("update link_codes set expires_at = now() - interval '2 days'")
+    await db.execute("update processed_updates set seen_at = now() - interval '8 days' where update_id='old'")
+    await auth.cleanup()
+    assert await db.fetchval("select count(*) from link_tokens") == 0
+    assert await db.fetchval("select count(*) from link_codes") == 0
+    assert [r["update_id"] for r in await db.fetch("select update_id from processed_updates")] == ["new"]

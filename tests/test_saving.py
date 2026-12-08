@@ -118,3 +118,25 @@ async def test_file_over_limit_after_download_refused(db, user, fake_drive, fake
     await saving.save_incoming_file(user, _msg(), chat)
     assert chat.texts == ["That file is over 20 MB, I can't take it yet."]
     assert fake_drive["uploads"] == []
+
+
+async def test_race_cleanup_failure_still_says_already_saved(db, user, fake_drive, fake_describe, monkeypatch):
+    from app import docs
+    chat = FakeChat({"F": b"%PDF-bill"})
+    await saving.save_incoming_file(user, _msg(), chat)
+
+    async def miss(u, sha):
+        return None
+
+    async def trash_fails(u, file_id):
+        raise httpx.ConnectError("down")
+    real_find = docs.find_by_hash
+    calls = {"n": 0}
+
+    async def miss_first(u, sha):
+        calls["n"] += 1
+        return None if calls["n"] == 1 else await real_find(u, sha)
+    monkeypatch.setattr(docs, "find_by_hash", miss_first)
+    monkeypatch.setattr(drive, "trash", trash_fails)
+    await saving.save_incoming_file(user, _msg(), chat)
+    assert chat.texts[-1] == "Already saved as Electricity Bill"

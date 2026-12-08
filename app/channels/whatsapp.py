@@ -24,6 +24,8 @@ def parse(payload: dict) -> list[Incoming]:
                     i = m["image"]
                     out.append(Incoming(**base, file_ref=i["id"], file_name="photo.jpg",
                                         mime=i.get("mime_type", "image/jpeg"), caption=i.get("caption")))
+                elif kind != "reaction":
+                    out.append(Incoming(**base))  # voice, video, sticker...: handle() explains
     return out
 
 

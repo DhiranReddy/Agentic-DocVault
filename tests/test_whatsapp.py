@@ -72,11 +72,13 @@ def test_parse_document_and_image():
          "document": {"id": "M1", "filename": "bill.pdf", "mime_type": "application/pdf", "caption": "dec"}},
         {"from": "9199", "id": "w2", "type": "image", "image": {"id": "M2", "mime_type": "image/jpeg"}},
         {"from": "9199", "id": "w3", "type": "text", "text": {"body": "electricity bill"}},
-        {"from": "9199", "id": "w4", "type": "sticker", "sticker": {"id": "S"}}))
+        {"from": "9199", "id": "w4", "type": "sticker", "sticker": {"id": "S"}},
+        {"from": "9199", "id": "w5", "type": "reaction", "reaction": {"emoji": "👍"}}))
     assert msgs == [
         Incoming("whatsapp", "9199", "w1", file_ref="M1", file_name="bill.pdf", mime="application/pdf", caption="dec"),
         Incoming("whatsapp", "9199", "w2", file_ref="M2", file_name="photo.jpg", mime="image/jpeg"),
         Incoming("whatsapp", "9199", "w3", text="electricity bill"),
+        Incoming("whatsapp", "9199", "w4"),  # unsupported: gets an explanation; reactions get nothing
     ]
 
 

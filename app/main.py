@@ -24,6 +24,8 @@ WELCOME = ("Hi! I'm DocVault. I save your documents to your own Google Drive and
            "I keep each doc's name, summary and text so I can search it; the files stay in your Drive. "
            "Connect here: {link}")
 CONNECTED = "Connected! Forward me any document to save it, or ask me for one you've saved."
+UNSUPPORTED = "I can save documents and photos. Send it as a file or a photo, or ask me for a document."
+UNLINKED_LIMIT = 5  # replies per minute to a chat that hasn't connected yet
 
 CHATS: dict[str, type] = {"telegram": telegram.TelegramChat, "whatsapp": whatsapp.WhatsAppChat}
 
@@ -33,14 +35,14 @@ def chat_for(channel: str, external_id: str) -> Chat:
 
 
 # ponytail: per-process rate limit; move to Postgres/Redis if you run more than one instance
-_hits: dict[int, deque] = {}
+_hits: dict[object, deque] = {}
 
 
-def _rate_limited(user_id: int) -> bool:
-    now, q = time.monotonic(), _hits.setdefault(user_id, deque())
+def _rate_limited(key: object, limit: int = RATE_LIMIT) -> bool:
+    now, q = time.monotonic(), _hits.setdefault(key, deque())
     while q and q[0] <= now - RATE_WINDOW:
         q.popleft()
-    if len(q) >= RATE_LIMIT:
+    if len(q) >= limit:
         return True
     q.append(now)
     return False
@@ -59,7 +61,10 @@ async def handle(msg: Incoming, chat: Chat) -> None:
             return
         user_id = await auth.user_for_identity(msg.channel, msg.external_id)
         if user_id is None:
-            await chat.send_text(WELCOME.format(link=await auth.create_link(msg.channel, msg.external_id)))
+            if _rate_limited((msg.channel, msg.external_id), UNLINKED_LIMIT):
+                return  # don't answer spam from strangers
+            welcome = WELCOME.format(link=await auth.create_link(msg.channel, msg.external_id))
+            await chat.send_text(welcome + (" Then send your document again." if msg.file_ref else ""))
             return
         if _rate_limited(user_id):
             await chat.send_text("Slow down a little, try again in a minute.")
@@ -73,6 +78,11 @@ async def handle(msg: Incoming, chat: Chat) -> None:
             return
         text = (msg.text or "").strip()
         if not text:
+            await chat.send_text(UNSUPPORTED)
+            return
+        if text == "/connect":
+            link = await auth.create_link(msg.channel, msg.external_id)
+            await chat.send_text(f"Connect or reconnect Google Drive here: {link}")
             return
         if text == "/deleteaccount":
             await auth.delete_account(user_id)

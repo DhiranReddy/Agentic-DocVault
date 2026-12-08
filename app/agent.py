@@ -82,6 +82,14 @@ async def _run_tool(user_id: int, chat: Chat, name: str, raw_args: str) -> dict:
         doc = None
     if not doc:
         return {"error": "not found"}
+    try:
+        return await _doc_tool(user_id, chat, name, args, doc)
+    except drive.DriveFileGone:
+        await docs.delete_doc(user_id, doc.id)
+        return {"error": f"'{doc.title}' is no longer in the user's Google Drive, so it was removed from DocVault."}
+
+
+async def _doc_tool(user_id: int, chat: Chat, name: str, args: dict, doc: docs.DocRow) -> dict:
     if name == "send_doc":
         await chat.send_file(f"{doc.title}{_ext(doc.mime)}", await drive.download(user_id, doc.drive_file_id), doc.mime)
         return {"status": "sent", "title": doc.title}
@@ -129,7 +137,7 @@ async def _converse(user_id: int, text: str, chat: Chat) -> str:
 
 async def run_agent(user_id: int, text: str, chat: Chat) -> str:
     pending = _pending_delete.pop(user_id, None)
-    if pending and pending[1] > time.time() and text.strip().lower() in YES:
+    if pending and pending[1] > time.time() and text.strip().lower().strip(".!") in YES:
         reply = await _confirmed_delete(user_id, pending[0])
     else:
         reply = await _converse(user_id, text, chat)

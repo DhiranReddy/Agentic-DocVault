@@ -59,7 +59,7 @@ def test_parse_photo_picks_largest():
 
 def test_group_messages_and_other_updates_ignored():
     assert telegram.parse(_update(chat_type="group", text="hi")) is None
-    assert telegram.parse(_update(sticker={"file_id": "x"})) is None
+    assert telegram.parse({"update_id": 3, "my_chat_member": {}}) is None
     assert telegram.parse({"update_id": 2, "edited_message": {}}) is None
 
 
@@ -233,3 +233,35 @@ def test_bot_token_not_logged():
     import logging
     # httpx logs full request URLs at INFO, and Telegram puts the bot token in the URL
     assert logging.getLogger("httpx").level >= logging.WARNING  # set explicitly; root level differs under pytest
+
+
+def test_unsupported_media_parsed_as_empty_message():
+    m = telegram.parse(_update(voice={"file_id": "v"}))
+    assert (m.text, m.file_ref) == (None, None)
+
+
+async def test_unsupported_media_gets_explanation(linked_user):
+    chat = FakeChat()
+    await main.handle(Incoming("telegram", "42", "1"), chat)
+    assert chat.texts == [main.UNSUPPORTED]
+
+
+async def test_file_before_connecting_asks_to_resend(db):
+    chat = FakeChat()
+    await main.handle(Incoming("telegram", "42", "1", file_ref="D", file_size=10), chat)
+    assert chat.texts[0].endswith("Then send your document again.")
+
+
+async def test_unlinked_chat_spam_is_capped_and_reuses_link(db):
+    chat = FakeChat()
+    for i in range(8):
+        await main.handle(_text("hi", str(i)), chat)
+    assert len(chat.texts) == main.UNLINKED_LIMIT
+    assert len({t.split("?t=")[1] for t in chat.texts}) == 1
+    assert await db.fetchval("select count(*) from link_tokens") == 1
+
+
+async def test_connect_command_sends_fresh_link_to_linked_user(linked_user):
+    chat = FakeChat()
+    await main.handle(_text("/connect"), chat)
+    assert chat.texts[0].startswith("Connect or reconnect Google Drive here: https://docvault.test/auth/google/start?t=")

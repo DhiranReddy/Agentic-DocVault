@@ -22,7 +22,7 @@ def parse(update: dict) -> Incoming | None:
                         file_size=p.get("file_size"))
     if "text" in msg:
         return Incoming(**base, text=msg["text"])
-    return None
+    return Incoming(**base)  # voice, video, sticker...: handle() explains what it can take
 
 
 class TelegramChat:
