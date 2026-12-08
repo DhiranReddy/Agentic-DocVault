@@ -21,6 +21,12 @@ class Settings:
     whatsapp_app_secret: str = ""
     whatsapp_verify_token: str = ""
     whatsapp_display_number: str = ""
+    admin_telegram_chat_id: str = ""
+    cron_secret: str = ""
+    postmark_inbound_address: str = ""
+    postmark_webhook_secret: str = ""
+    google_api_key: str = ""
+    google_app_id: str = ""
 
 
 settings = Settings(**{f.name: os.environ.get(f.name.upper(), "") for f in fields(Settings)})

@@ -9,13 +9,14 @@ from contextlib import asynccontextmanager
 from fastapi import BackgroundTasks, FastAPI, Header, Query, Request, Response
 from fastapi.responses import PlainTextResponse
 
-from app import agent, auth, db, drive, saving
+from app import agent, alerts, auth, db, drive, saving
 from app.channels import Chat, Incoming, telegram, whatsapp
 from app.config import settings
 
 logging.basicConfig(level=logging.INFO)
 # httpx logs full URLs at INFO, and Telegram API URLs contain the bot token
 logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger().addHandler(alerts.AdminAlertHandler())
 log = logging.getLogger(__name__)
 
 RATE_LIMIT, RATE_WINDOW = 30, 60.0
