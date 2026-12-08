@@ -1,0 +1,143 @@
+# DocVault: design
+
+Date: 2026-12-08 · Status: draft, awaiting approval
+
+## Intent
+
+People receive important documents in chat (bills, tickets, certificates, IDs) and lose track of them. Finding one later means scrolling through chats and folders. DocVault is a chat bot: you forward a doc to it once, it files the doc in **your own Google Drive**, and later you type "electricity bill" and get the file back in seconds.
+
+The product is retrieval. Storage is only the means to it.
+
+## Goals (v1)
+
+- Forward or upload a doc → it is saved to the user's Drive under a clear name, and the bot confirms.
+- Ask in plain words → the bot sends the right file back, usually in under 5 seconds.
+- Follow-ups work: "both of them", "no, the older one", "rename it", "delete that".
+- One account works from several chat apps: a doc saved via Telegram can be fetched via WhatsApp.
+- Channels: **Telegram first** (build and test), **WhatsApp second** (public launch). The user base mostly receives docs on WhatsApp.
+
+## Non-goals (v1)
+
+- Finding docs already in the user's Drive that weren't sent through the bot. Later this comes through Google's file picker, or through full Drive access after Google's security audit.
+- Answering questions about a doc's contents ("what's the due date?"). The bot fetches files only.
+- Cloud providers other than Google Drive. Keep storage code in one module so OneDrive or Dropbox can be added later.
+- Discord, Slack, a web dashboard, shared or family vaults.
+
+## Anti-goals (failure even if it "works")
+
+- The bot says "Saved" but the file isn't in Drive. **Confirm only after the Drive upload succeeds.**
+- A doc gets sent to the wrong person. Every query is scoped to the user linked to the chat identity that sent the message.
+- Replies feel slow (about 10 seconds or more for a fetch).
+
+## Constraints
+
+- Python, FastAPI, Neon Postgres.
+- Google Drive scope `drive.file` only (plus `openid email`). This needs no restricted-scope security audit, and the app can see only files it created.
+- Telegram bots can download files up to 20 MB. WhatsApp Cloud API needs Meta business verification, so apply now; it takes 1–2 weeks.
+- LLM: the NVIDIA API catalog is free but documented as a trial for evaluation and prototyping, with rate limits around 40 requests/min. **Use it for development; choose a paid endpoint before public launch** (see Open decisions).
+
+## Approaches considered
+
+1. **Search pipeline, no agent.** One LLM call turns the message into search terms, then Postgres search, then send. Fastest and cheapest, but it can't handle follow-ups, multiple docs or corrections.
+2. **Tool-using agent in the FastAPI app.** ← **Chosen.** The LLM gets a small set of tools and decides what to call. It handles follow-ups, and replies take about 2–5 seconds.
+3. **Anthropic Managed Agents.** Rejected: a hosted container per session adds latency and runtime cost to short chat turns, and the tools need per-user Drive tokens that live in our backend anyway.
+
+## Design
+
+### Components
+
+One FastAPI service plus Neon. No queue and no separate worker in v1.
+
+| Route | Purpose |
+|---|---|
+| `POST /webhooks/telegram` | Telegram updates. Verify the `X-Telegram-Bot-Api-Secret-Token` header. |
+| `POST /webhooks/whatsapp` (+ `GET` verify) | Phase 2. Verify `X-Hub-Signature-256`. |
+| `GET /auth/google/start?t=<link_token>` | Starts Google OAuth for a chat identity. |
+| `GET /auth/google/callback` | Finishes OAuth, links the identity, and tells the user in chat "Connected". |
+
+Each channel is one small adapter with four functions: parse incoming → `{channel, external_id, text | file}`, download file, send text, send file. Everything after parsing is shared.
+
+### Onboarding and linking
+
+1. An unknown chat identity messages the bot. The bot creates a one-time `link_token` (random, expires in 15 minutes, tied to `channel + external_id`) and replies with the sign-in link.
+2. The user signs in with Google and grants `drive.file`. The callback finds or creates the user by Google `sub`, stores the **encrypted** refresh token, and links the chat identity.
+3. Linking a second chat app uses the same flow. Signing in with the same Google account is what joins the two identities, so no pairing codes are needed.
+4. Create a `DocVault` folder in the user's Drive on first upload and store its ID.
+
+### Saving a doc
+
+1. The webhook receives a file. Reply "Got it, saving…" right away, return 200, and continue in a FastAPI `BackgroundTasks` task.
+   *(ponytail: a task in flight is lost if the process restarts; move to a real queue once that actually costs users docs.)*
+2. Download from the channel. Compute sha256. If the user already has that hash, reply "Already saved as <name>" and stop.
+3. Extract:
+   - PDF with a text layer → extract text with `pypdf`.
+   - Scanned PDF (no text) → render the first 3 pages to images (`pypdfium2`) → vision model.
+   - Image (jpg/png/webp) → vision model.
+   - Any other type → save it, and index by filename and caption only.
+4. One LLM call with the text or images returns JSON: `title`, `doc_type` (bill, id, ticket, certificate, receipt, contract, medical, other), `doc_date`, `issuer`, `summary` (one or two lines), `keywords`. Validate it; on failure fall back to the original filename.
+5. Upload to Drive as `YYYY-MM <Title> - <Issuer>.<ext>`. **Only after Drive returns a file ID**, insert the `documents` row and reply "Saved: <title>".
+6. Any failure → tell the user plainly ("Couldn't save that, please try again"). Never fail silently.
+7. If Google rejects the refresh token (revoked or expired) → send a fresh sign-in link: "Your Drive got disconnected, reconnect here".
+
+Builder's calls (minor): Telegram photos arrive compressed, so take the largest size; documents arrive as-is. A caption sent with the file is passed to extraction as a hint. Albums and multiple files are processed one by one, each with its own confirmation.
+
+### Fetching (the agent)
+
+On every text message from a linked user:
+
+- Context: system prompt, the last 10 chat turns for that user (from `chat_messages`), the new message.
+- Tools (all scoped server-side to the current `user_id`; the model never supplies a user ID):
+  - `search_docs(query, doc_type?, date_from?, date_to?)` → up to 5 `{doc_id, title, doc_type, doc_date, issuer, summary}`
+  - `send_doc(doc_id)` → downloads from Drive and sends through the channel the user is chatting on
+  - `list_recent(limit=5)`
+  - `rename_doc(doc_id, new_title)` → renames in Drive and the DB
+  - `delete_doc(doc_id)` → moves the file to Drive trash and deletes the row. **The bot must ask "Delete <title>? (yes/no)" and get a yes in the next message before calling this.**
+- Behaviour: one clear match → send it. Several → a numbered list. None → say so and suggest `list_recent`.
+- Loop cap: 5 tool rounds per message, then reply with what it has.
+- The agent loop is hand-written (about 30 lines) on the OpenAI-compatible Python SDK. `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL` and `LLM_VISION_MODEL` come from env, so switching provider is a config change.
+
+### Search
+
+- `documents.search_tsv`: a generated `tsvector` over title (weight A), issuer and keywords (B), summary (C) and content text (D). GIN index.
+- Query with `websearch_to_tsquery`, plus `pg_trgm` similarity on the title for typos. Rank by `ts_rank` with a small recency boost. Apply filters on `doc_type` and `doc_date`.
+- No embeddings in v1: the agent can retry with synonyms ("rent agreement" → "lease"). *(ponytail: add pgvector if real queries miss in ways synonym retries don't fix.)*
+
+### Data model (Neon)
+
+```
+users(id, google_sub UNIQUE, email, drive_refresh_token_enc, drive_folder_id, created_at)
+chat_identities(channel, external_id, user_id → users, created_at, PRIMARY KEY(channel, external_id))
+link_tokens(token PK, channel, external_id, expires_at, used_at)
+documents(id, user_id → users, drive_file_id, title, mime, size, sha256, doc_type, doc_date, issuer,
+          summary, keywords, content_text, source_channel, created_at, search_tsv GENERATED,
+          UNIQUE(user_id, sha256))
+chat_messages(id, user_id → users, role, content JSONB, created_at)
+processed_updates(channel, update_id, PRIMARY KEY(channel, update_id))   -- webhook dedupe
+```
+
+### Security and privacy
+
+- Refresh tokens are encrypted with Fernet (key in env). Secrets live only in env.
+- Verify webhooks on every request. Ignore duplicate update IDs, since Telegram and WhatsApp retry.
+- Doc text is untrusted input. The agent sees only `summary` and metadata, never full `content_text`, and its tools can touch only that user's docs. A malicious doc can at worst affect its own owner's vault.
+- Per-user limit of roughly 30 messages a minute, so one user can't use up the LLM quota.
+- What we store: metadata, summary and extracted text, for search. File bytes are never kept after upload. Tell users this in the sign-in reply.
+- "/deleteaccount" removes all of the user's rows and revokes the Google token. Their Drive files remain theirs.
+
+### WhatsApp (phase 2)
+
+Uses the Cloud API: a webhook, media download through the Graph API (two calls: get URL, then download), and the send-document endpoint. Replies always go out within 24 hours of the user's own message, so no message templates are needed. Only the adapter is new; everything else is shared.
+
+## Success criteria
+
+- Fetch reply in under 5 s (p50) and under 10 s (p95).
+- The right doc is in the bot's first reply for at least 8 of 10 real queries from test users.
+- No doc confirmed as saved is ever missing from Drive.
+
+## Open decisions
+
+- **Production LLM** (before public launch): NVIDIA's paid or partner endpoints, Claude (for example Haiku 5.5 for extraction and Opus 5.5 for the agent), or another provider. Whichever it is, it needs a vision model and reliable tool calling. Because of the env-based config, this is a config change unless the chosen provider isn't OpenAI-compatible.
+
+## Left to the builder
+
+Hosting (any container host near the Neon region), Drive client library (`google-api-python-client` or `httpx`), Telegram library or raw Bot API, migration tool, exact prompts, and which NVIDIA catalog models to use (must support tool calling; the vision model must accept images).
