@@ -101,3 +101,14 @@ async def test_email_without_attachments_explained(user, client, chats, saved):
     await client.post("/webhooks/email", json=_payload(await _address(), []), headers=AUTH)
     assert chats[("telegram", "42")].texts == [
         "Got your email \"Your December bill\" but it had no attachments to save."]
+
+
+async def test_features_not_configured_say_so(user, monkeypatch):
+    import dataclasses
+    blank = dataclasses.replace(main.settings, postmark_inbound_address="", google_api_key="")
+    monkeypatch.setattr(main, "settings", blank)
+    chat = FakeChat()
+    await main.handle(Incoming("telegram", "42", "1", text="/email"), chat)
+    await main.handle(Incoming("telegram", "42", "2", text="/import"), chat)
+    assert chat.texts == ["Email forwarding isn't set up on this server yet.",
+                          "Importing from Drive isn't set up on this server yet."]

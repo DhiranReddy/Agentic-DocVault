@@ -95,10 +95,16 @@ async def handle(msg: Incoming, chat: Chat) -> None:
             await chat.send_text(REMINDERS_ON if on else REMINDERS_OFF)
             return
         if text == "/import":
+            if not (settings.google_api_key and settings.google_app_id):
+                await chat.send_text("Importing from Drive isn't set up on this server yet.")
+                return
             link = await auth.create_link(msg.channel, msg.external_id, purpose="import")
             await chat.send_text(f"Pick files already in your Google Drive to add to DocVault: {link}")
             return
         if text in ("/email", "/email new"):
+            if not settings.postmark_inbound_address:
+                await chat.send_text("Email forwarding isn't set up on this server yet.")
+                return
             addr = email.address(await auth.email_code(user_id, rotate=text.endswith("new")))
             await chat.send_text(f"Forward documents to {addr} and I'll save the attachments. "
                                  "Anyone with this address can add files to your vault; send /email new for a new one.")

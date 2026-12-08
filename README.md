@@ -26,6 +26,11 @@ Copy `.env.example` to `.env` and fill it in. `.env` is git-ignored, so never co
 | `WHATSAPP_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID`, `WHATSAPP_APP_SECRET` | Phase 2: Meta developer app → WhatsApp → API Setup (a permanent token comes from a System User) |
 | `WHATSAPP_VERIFY_TOKEN` | Phase 2: any random string, entered again in Meta's webhook settings |
 | `WHATSAPP_DISPLAY_NUMBER` | Phase 2: the bot's WhatsApp number, digits only with country code, e.g. `919876543210` |
+| `WHATSAPP_REMINDER_TEMPLATE` | Optional. Name of a Meta-approved template with one body variable, e.g. "Reminder from DocVault: {{1}}". Without it, WhatsApp-only users get reminders only within 24 hours of their last message |
+| `CRON_SECRET` | Any random string. Your scheduler sends it to `/cron/daily` (see Deploy) |
+| `ADMIN_TELEGRAM_CHAT_ID` | Optional. Your own Telegram chat ID; server errors get sent there (at most one a minute). Find it by messaging [@userinfobot](https://t.me/userinfobot) |
+| `GOOGLE_API_KEY`, `GOOGLE_APP_ID` | For `/import` (step 2) |
+| `POSTMARK_INBOUND_ADDRESS`, `POSTMARK_WEBHOOK_SECRET` | For forwarding docs by email (see Email) |
 
 ## 2. Google Cloud setup (one time)
 
@@ -35,7 +40,13 @@ Copy `.env.example` to `.env` and fill it in. `.env` is git-ignored, so never co
 4. Credentials → Create OAuth client ID → **Web application** → Authorized redirect URI: `$PUBLIC_BASE_URL/auth/google/callback`.
 5. Copy the client ID and secret into `.env`.
 
-`drive.file` means the app can only see files it created itself. Because of that, Google doesn't require a security audit before you publish.
+For `/import` (picking files already in Drive):
+
+6. APIs & Services → Library → enable **Google Picker API**.
+7. Credentials → Create credentials → **API key**. Restrict it to *HTTP referrers* `$PUBLIC_BASE_URL/*` and to the Google Picker API. That's `GOOGLE_API_KEY`.
+8. `GOOGLE_APP_ID` is the **project number** (Cloud console home page → Project info).
+
+`drive.file` means the app can only see files it created itself, plus the ones you pick in `/import`. Because of that, Google doesn't require a security audit before you publish.
 
 ## 3. Run locally
 
@@ -69,6 +80,47 @@ curl "https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/setWebhook" \
 4. Check Google Drive: a `DocVault` folder should hold both, named like `2026-12 Electricity Bill - TSSPDCL.pdf`.
 5. Ask "electricity bill" and the file comes back. Try "rename it to Power Bill", then "delete it" → "yes".
 6. `/deleteaccount` removes everything DocVault stored. Your Drive files stay.
+
+## 5. Commands
+
+| Send | What happens |
+|---|---|
+| any document or photo | saved to your Drive and indexed |
+| "electricity bill", "my passport and PAN" | the bot finds and sends them |
+| "what's my car insurance policy number?" | answered from the document's text, with the document attached |
+| "save my passport, photo and bank statement as Visa" / "send my Visa bundle" | bundles |
+| `/import` | pick files already in your Google Drive (Google asks you to sign in again) |
+| `/email`, `/email new` | your personal forwarding address (or a new one) |
+| `/reminders off`, `/reminders on` | expiry and due-date reminders, 30, 7 and 1 days before |
+| `/connect` | a fresh link to (re)connect Google Drive |
+| `/deleteaccount` | removes everything DocVault stored; your Drive files stay |
+
+To show these in Telegram's menu, register them with BotFather (`/setcommands`).
+
+Government ID and card numbers (Aadhaar, PAN, passport, 16-digit cards) are masked to their last 4 digits before anything is stored. The AI model reads the full document, but only the masked copy goes in the database.
+
+## 6. Deploy
+
+The `Dockerfile` works on Render, Fly and Railway. They all set `$PORT`.
+
+1. Create a web service from this repo with the Dockerfile, and add every variable from `.env`.
+2. Set `PUBLIC_BASE_URL` to the service URL. Update the Google redirect URI and the API-key referrer, then run the `setWebhook` command again.
+3. Call the daily job once a day. On Render, add a Cron Job (`0 3 * * *`); anywhere else, use GitHub Actions or cron-job.org:
+   ```bash
+   curl -X POST "$PUBLIC_BASE_URL/cron/daily" -H "X-Cron-Secret: $CRON_SECRET"
+   ```
+   It sends reminders and clears out expired sign-in links.
+4. Before real users, switch `LLM_*` to a paid endpoint. NVIDIA's free catalog is for evaluation only. Any OpenAI-compatible provider works; only the env vars change.
+
+**Database changes:** add a new file `app/migrations/NNN_description.sql`. It runs once, in order, at startup. Never edit a file that has already run.
+
+## Email
+
+Uses [Postmark](https://postmarkapp.com) inbound, which is free for low volume and needs no domain of your own.
+
+1. Postmark → Servers → your server → Inbound. Copy the inbound address (`abc123@inbound.postmarkapp.com`) into `POSTMARK_INBOUND_ADDRESS`.
+2. Set the inbound webhook URL to `https://postmark:$POSTMARK_WEBHOOK_SECRET@<your host>/webhooks/email`.
+3. In the chat, send `/email` to get your personal address (`abc123+<code>@inbound.postmarkapp.com`). Forward bills there and the attachments are saved; inline logos are skipped.
 
 ## WhatsApp (phase 2)
 
