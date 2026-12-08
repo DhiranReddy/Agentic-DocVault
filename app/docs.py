@@ -100,3 +100,38 @@ async def recent_chat(user_id: int, limit: int = 10) -> list[tuple[str, str]]:
         "select role, content from (select id, role, content from chat_messages where user_id=$1 "
         "order by id desc limit $2) t order by id", user_id, limit)
     return [(r["role"], r["content"]) for r in rows]
+
+
+async def save_bundle(user_id: int, name: str, doc_ids: list[int]) -> list[str]:
+    """Create or replace the user's bundle called `name` (case-insensitive). Ignores ids that aren't theirs."""
+    async with pool().acquire() as conn, conn.transaction():
+        await conn.execute("delete from bundles where user_id=$1 and lower(name)=lower($2)", user_id, name)
+        bundle_id = await conn.fetchval("insert into bundles(user_id, name) values($1,$2) returning id", user_id, name)
+        rows = await conn.fetch(
+            """insert into bundle_docs(bundle_id, doc_id, position)
+               select $1, d.id, array_position($3::bigint[], d.id) from documents d
+               where d.user_id = $2 and d.id = any($3::bigint[])
+               returning doc_id""", bundle_id, user_id, doc_ids)
+        kept = {r["doc_id"] for r in rows}
+        titles = {r["id"]: r["title"] for r in await conn.fetch(
+            "select id, title from documents where id = any($1::bigint[])", list(kept))}
+    return [titles[i] for i in doc_ids if i in kept]
+
+
+async def get_bundle(user_id: int, name: str) -> list[DocRow] | None:
+    bundle_id = await pool().fetchval(
+        "select id from bundles where user_id=$1 and lower(name)=lower($2)", user_id, name)
+    if bundle_id is None:
+        return None
+    rows = await pool().fetch(
+        f"select {', '.join('d.' + c for c in _COLS.split(', '))} from bundle_docs b join documents d on d.id = b.doc_id "
+        "where b.bundle_id=$1 order by b.position", bundle_id)
+    return [_row(r) for r in rows]
+
+
+async def list_bundles(user_id: int) -> list[tuple[str, list[str]]]:
+    rows = await pool().fetch(
+        """select b.name, coalesce(array_agg(d.title order by bd.position) filter (where d.id is not null), '{}') titles
+           from bundles b left join bundle_docs bd on bd.bundle_id = b.id left join documents d on d.id = bd.doc_id
+           where b.user_id=$1 group by b.id, b.name order by b.name""", user_id)
+    return [(r["name"], list(r["titles"])) for r in rows]

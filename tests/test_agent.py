@@ -139,7 +139,8 @@ async def test_history_limited_to_10_turns(users, fake_drive, monkeypatch):
     assert msgs[0]["role"] == "system"
     assert [m["content"] for m in msgs[1:]] == [f"m{i}" for i in range(2, 12)] + ["new"]
     assert {t["function"]["name"] for t in fake.sent[0]["tools"]} == {
-        "search_docs", "send_doc", "read_doc", "list_recent", "rename_doc", "delete_doc"}
+        "search_docs", "send_doc", "read_doc", "list_recent", "rename_doc", "delete_doc",
+        "save_bundle", "send_bundle", "list_bundles"}
 
 
 async def test_delete_confirmation_text_comes_from_code(users, fake_drive, monkeypatch):
@@ -203,3 +204,35 @@ async def test_read_doc_scoped_to_user(users, fake_drive, monkeypatch):
     await agent.run_agent(a, "q", chat)
     assert json.loads(_tool_results(fake)[0]) == {"error": "not found"}
     assert chat.sent_files == []
+
+
+async def test_bundles_save_send_replace(users, fake_drive, monkeypatch):
+    a, b = users
+    p = await _doc(a, "Passport", "p")
+    s = await _doc(a, "Bank Statement", "s")
+    theirs = await _doc(b, "Their Doc", "t")
+    fake = _llm(monkeypatch, [[("save_bundle", {"name": "Visa", "doc_ids": [p.id, s.id, theirs.id]})], "Saved."])
+    await agent.run_agent(a, "save these as visa", FakeChat())
+    assert json.loads(fake.sent[-1]["messages"][-1]["content"]) == {"saved": "Visa", "titles": ["Passport", "Bank Statement"]}
+
+    _llm(monkeypatch, [[("send_bundle", {"name": "visa"})], "Here's your Visa bundle."])
+    chat = FakeChat()
+    await agent.run_agent(a, "send my visa docs", chat)
+    assert [f[0] for f in chat.sent_files] == ["Passport.pdf", "Bank Statement.pdf"]
+
+    _llm(monkeypatch, [[("save_bundle", {"name": "VISA", "doc_ids": [p.id]})], "ok"])
+    await agent.run_agent(a, "visa is just the passport now", FakeChat())
+    fake = _llm(monkeypatch, [[("list_bundles", {}), ("send_bundle", {"name": "Taxes"})], "ok"])
+    await agent.run_agent(a, "what bundles?", FakeChat())
+    results = [json.loads(m["content"]) for m in fake.sent[-1]["messages"] if m["role"] == "tool"]
+    assert results[0] == {"bundles": [{"name": "VISA", "titles": ["Passport"]}]}
+    assert results[1] == {"error": "no bundle named Taxes", "bundles": ["VISA"]}
+
+
+async def test_bundle_loses_deleted_docs_and_is_private(users, fake_drive, monkeypatch, db):
+    a, b = users
+    p = await _doc(a, "Passport", "p")
+    await docs.save_bundle(a, "Visa", [p.id])
+    await docs.delete_doc(a, p.id)
+    assert await docs.get_bundle(a, "visa") == []
+    assert await docs.get_bundle(b, "visa") is None
