@@ -60,8 +60,8 @@ Each channel is one small adapter with four functions: parse incoming → `{chan
 ### Onboarding and linking
 
 1. An unknown chat identity messages the bot. The bot creates a one-time `link_token` (random, expires in 15 minutes, tied to `channel + external_id`) and replies with the sign-in link.
-2. The user signs in with Google and grants `drive.file`. The callback finds or creates the user by Google `sub`, stores the **encrypted** refresh token, and links the chat identity.
-3. Linking a second chat app uses the same flow. Signing in with the same Google account is what joins the two identities, so no pairing codes are needed.
+2. The user signs in with Google and grants `drive.file`. The callback refuses if the Drive box was left unticked. It finds or creates the user by Google `sub` and stores the **encrypted** refresh token. **It does not link the chat that asked for the link**, because a sign-in link can be forwarded to someone else (phishing: the attacker's chat would get the victim's documents). Instead the page shows a one-time code (15 minutes, single use) and a "Finish in Telegram/WhatsApp" deep link (`t.me/<bot>?start=link_<code>`, `wa.me/<number>?text=link_<code>`). Whichever chat sends the code gets linked, and the bot replies "Connected!". *(Changed after code review, 2026-12-08.)*
+3. Linking a second chat app uses the same flow. Signing in with the same Google account is what joins the two identities.
 4. Create a `DocVault` folder in the user's Drive on first upload and store its ID.
 
 ### Saving a doc
@@ -91,7 +91,7 @@ On every text message from a linked user:
   - `send_doc(doc_id)` → downloads from Drive and sends through the channel the user is chatting on
   - `list_recent(limit=5)`
   - `rename_doc(doc_id, new_title)` → renames in Drive and the DB
-  - `delete_doc(doc_id)` → moves the file to Drive trash and deletes the row. **The bot must ask "Delete <title>? (yes/no)" and get a yes in the next message before calling this.**
+  - `delete_doc(doc_id)` → moves the file to Drive trash and deletes the row. Calling it only arms a pending delete; code (not the model) replies "Delete <title>? (yes/no)" and a yes in the next message performs it.
 - Behaviour: one clear match → send it. Several → a numbered list. None → say so and suggest `list_recent`.
 - Loop cap: 5 tool rounds per message, then reply with what it has.
 - The agent loop is hand-written (about 30 lines) on the OpenAI-compatible Python SDK. `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL` and `LLM_VISION_MODEL` come from env, so switching provider is a config change.
@@ -141,3 +141,16 @@ Uses the Cloud API: a webhook, media download through the Graph API (two calls: 
 ## Left to the builder
 
 Hosting (any container host near the Neon region), Drive client library (`google-api-python-client` or `httpx`), Telegram library or raw Bot API, migration tool, exact prompts, and which NVIDIA catalog models to use (must support tool calling; the vision model must accept images).
+
+## v1.1 additions (2026-12-08)
+
+Built after v1, at the user's request. Two of these were v1 non-goals: answering from a doc's contents, and importing existing Drive files.
+
+- **Review follow-ups.** One folder even for albums; unsupported media explained; docs removed in Drive are dropped from the vault; "Yes!" confirms; unconnected chats capped at 5 replies a minute; `/connect`; daily cleanup of stale rows.
+- **ID masking.** Aadhaar, PAN, Indian passport and 16-digit card numbers are masked to the last 4 digits in everything stored (text, title, summary, keywords, caption). The model still sees the original.
+- **Production.** Numbered SQL migrations under an advisory lock; Neon `-pooler` URLs disable asyncpg's statement cache; ERROR logs go to `ADMIN_TELEGRAM_CHAT_ID` (throttled, bot token redacted); Dockerfile.
+- **Reminders.** `expires_on` is extracted (expiry or due date). `/cron/daily` reminds 30/7/1 days before, at most once per threshold, through the user's most recently used chat. WhatsApp outside 24h needs an approved template (`WHATSAPP_REMINDER_TEMPLATE`); without one it falls back to another chat or retries the next day. `/reminders on|off`.
+- **Questions about a doc.** A `read_doc` tool gives the model up to 8,000 chars of the (masked) text. Any doc it read is attached to the answer, in code. The prompt treats the text as data; the damage injected text can do is limited to the owner's own vault, and deletes still need a code-checked "yes".
+- **Email in.** Postmark inbound. Per-user address `<inbox>+<code>@…` (rotate with `/email new`), basic-auth webhook, deduped on MessageID, inline images and signatures skipped, at most 10 attachments, confirmations sent to the user's latest chat.
+- **Drive import.** `/import` sends a link that re-runs Google sign-in (online access) and refuses a Google account other than the vault owner's. It then shows the Google Picker with an import-only code (separate `purpose`; it can't link a chat). Picked files are indexed in place: no upload. Google-native files, trashed files, files over 20 MB and duplicates are skipped.
+- **Bundles.** `save_bundle` (case-insensitive name, replaced on save; other users' doc IDs ignored), `send_bundle`, `list_bundles`. Deleting a doc removes it from its bundles.
