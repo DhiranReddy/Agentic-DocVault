@@ -2,6 +2,22 @@
 
 A chat bot that saves the documents you forward it into **your own Google Drive**, and sends them back when you ask in plain words ("electricity bill", "my passport").
 
+## Project structure
+
+```text
+app/
+  main.py                 FastAPI app, webhooks, and chat orchestration
+  core/                   Runtime configuration and shared application settings
+  database/               PostgreSQL pool and ordered SQL migrations
+  services/               Authentication, document, extraction, and chat use cases
+  integrations/           Google Drive, LLM, email, and alert provider clients
+  channels/               Telegram, WhatsApp, and inbound-email adapters
+tests/                    Automated tests and test helpers
+docs/                     Design specifications and project notes
+```
+
+The repository is currently backend-only; there is no separate frontend application.
+
 - Telegram works now. WhatsApp is phase 2.
 - Python + FastAPI + Neon Postgres. The AI model can be any OpenAI-compatible endpoint (NVIDIA's free API during development).
 - Design: [docs/superpowers/specs/2026-12-08-docvault-design.md](docs/superpowers/specs/2026-12-08-docvault-design.md)
@@ -31,6 +47,7 @@ Copy `.env.example` to `.env` and fill it in. `.env` is git-ignored, so never co
 | `ADMIN_TELEGRAM_CHAT_ID` | Optional. Your own Telegram chat ID; server errors get sent there (at most one a minute). Find it by messaging [@userinfobot](https://t.me/userinfobot) |
 | `GOOGLE_API_KEY`, `GOOGLE_APP_ID` | For `/import` (step 2) |
 | `POSTMARK_INBOUND_ADDRESS`, `POSTMARK_WEBHOOK_SECRET` | For forwarding docs by email (see Email) |
+| `POSTMARK_SERVER_TOKEN`, `POSTMARK_FROM_EMAIL` | Optional; enables outbound document email from chat |
 
 ## 2. Google Cloud setup (one time)
 
@@ -89,6 +106,10 @@ curl "https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/setWebhook" \
 | "electricity bill", "my passport and PAN" | the bot finds and sends them |
 | "what's my car insurance policy number?" | answered from the document's text, with the document attached |
 | "save my passport, photo and bank statement as Visa" / "send my Visa bundle" | bundles |
+| "save it in Taxes/2026" in the file caption | stores the file in that Drive folder |
+| "move my passport to Identity/2026" | moves it and updates the location index |
+| "share my passport with friend@example.com" | grants Google Drive read access to that person |
+| "email my passport to friend@example.com" | sends the file as an attachment |
 | `/import` | pick files already in your Google Drive (Google asks you to sign in again) |
 | `/email`, `/email new` | your personal forwarding address (or a new one) |
 | `/reminders off`, `/reminders on` | expiry and due-date reminders, 30, 7 and 1 days before |
@@ -112,7 +133,7 @@ The `Dockerfile` works on Render, Fly and Railway. They all set `$PORT`.
    It sends reminders and clears out expired sign-in links.
 4. Before real users, switch `LLM_*` to a paid endpoint. NVIDIA's free catalog is for evaluation only. Any OpenAI-compatible provider works; only the env vars change.
 
-**Database changes:** add a new file `app/migrations/NNN_description.sql`. It runs once, in order, at startup. Never edit a file that has already run.
+**Database changes:** add a new file `app/database/migrations/NNN_description.sql`. It runs once, in order, at startup. Never edit a file that has already run.
 
 ## Email
 
@@ -121,6 +142,8 @@ Uses [Postmark](https://postmarkapp.com) inbound, which is free for low volume a
 1. Postmark → Servers → your server → Inbound. Copy the inbound address (`abc123@inbound.postmarkapp.com`) into `POSTMARK_INBOUND_ADDRESS`.
 2. Set the inbound webhook URL to `https://postmark:$POSTMARK_WEBHOOK_SECRET@<your host>/webhooks/email`.
 3. In the chat, send `/email` to get your personal address (`abc123+<code>@inbound.postmarkapp.com`). Forward bills there and the attachments are saved; inline logos are skipped.
+
+For outbound email, set `POSTMARK_SERVER_TOKEN` to the server API token and `POSTMARK_FROM_EMAIL` to a verified sender. Then ask the bot, for example: `email my passport to friend@example.com`.
 
 ## WhatsApp (phase 2)
 
