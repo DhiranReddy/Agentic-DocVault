@@ -9,7 +9,7 @@ async def test_schema_creates_tables_and_tsvector(db):
 
 async def test_every_migration_recorded_and_rerun_is_noop(db):
     from pathlib import Path
-    from app import db as dbmod
+    from app import database as dbmod
     files = sorted(p.stem for p in (Path(dbmod.__file__).parent / "migrations").glob("*.sql"))
     assert files and files[0].startswith("001")
     assert [r["version"] for r in await db.fetch("select version from schema_migrations order by version")] == files
@@ -18,6 +18,6 @@ async def test_every_migration_recorded_and_rerun_is_noop(db):
 
 
 def test_neon_pooler_disables_statement_cache():
-    from app import db as dbmod
+    from app import database as dbmod
     assert dbmod._pool_kwargs("postgresql://u:p@ep-x-pooler.us-east-2.aws.neon.tech/db")["statement_cache_size"] == 0
     assert "statement_cache_size" not in dbmod._pool_kwargs("postgresql://localhost/db")

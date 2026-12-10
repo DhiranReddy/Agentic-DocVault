@@ -2,7 +2,8 @@ import json
 
 import pytest
 
-from app import agent, docs, drive, llm
+from app.services import agent, docs
+from app.integrations import drive, llm
 from tests.fakes import FakeChat, FakeLLM
 
 
@@ -27,7 +28,7 @@ async def _doc(u, title, sha, content="secret content text"):
 
 @pytest.fixture
 def fake_drive(monkeypatch):
-    state = {"trashed": [], "renamed": []}
+    state = {"trashed": [], "renamed": [], "moved": [], "shared": []}
 
     async def download(u, file_id):
         return b"bytes-of-" + file_id.encode()
@@ -38,9 +39,22 @@ def fake_drive(monkeypatch):
     async def rename(u, file_id, name):
         state["renamed"].append((file_id, name))
 
+    async def ensure_location(u, location):
+        return location, "folder-" + location.replace("/", "-")
+
+    async def move_file(u, file_id, location):
+        state["moved"].append((file_id, location))
+
+    async def share_file(u, file_id, email, role):
+        state["shared"].append((file_id, email, role))
+        return "https://drive.google.com/file/d/test/view"
+
     monkeypatch.setattr(drive, "download", download)
     monkeypatch.setattr(drive, "trash", trash)
     monkeypatch.setattr(drive, "rename", rename)
+    monkeypatch.setattr(drive, "ensure_location", ensure_location)
+    monkeypatch.setattr(drive, "move_file", move_file)
+    monkeypatch.setattr(drive, "share_file", share_file)
     return state
 
 
@@ -140,7 +154,7 @@ async def test_history_limited_to_10_turns(users, fake_drive, monkeypatch):
     assert [m["content"] for m in msgs[1:]] == [f"m{i}" for i in range(2, 12)] + ["new"]
     assert {t["function"]["name"] for t in fake.sent[0]["tools"]} == {
         "search_docs", "send_doc", "read_doc", "list_recent", "rename_doc", "delete_doc",
-        "save_bundle", "send_bundle", "list_bundles"}
+        "save_bundle", "send_bundle", "list_bundles", "move_doc", "share_doc", "email_doc"}
 
 
 async def test_delete_confirmation_text_comes_from_code(users, fake_drive, monkeypatch):
@@ -236,3 +250,41 @@ async def test_bundle_loses_deleted_docs_and_is_private(users, fake_drive, monke
     await docs.delete_doc(a, p.id)
     assert await docs.get_bundle(a, "visa") == []
     assert await docs.get_bundle(b, "visa") is None
+
+
+async def test_move_doc_updates_drive_and_database(users, fake_drive, monkeypatch):
+    a, _ = users
+    d = await _doc(a, "Passport", "p")
+    fake = _llm(monkeypatch, [[("move_doc", {"doc_id": d.id, "location": "Identity/2026"})], "Moved."])
+    assert await agent.run_agent(a, "move passport to Identity/2026", FakeChat()) == "Moved."
+    moved = await docs.get_doc(a, d.id)
+    assert moved.location == "Identity/2026"
+    assert fake_drive["moved"] == [("drv-p", "Identity/2026")]
+
+
+async def test_share_doc_creates_google_permission(users, fake_drive, monkeypatch):
+    a, _ = users
+    d = await _doc(a, "Passport", "p")
+    _llm(monkeypatch, [[("share_doc", {"doc_id": d.id, "email": "friend@example.com", "role": "reader"})],
+                       "Shared."])
+    assert await agent.run_agent(a, "share passport with friend@example.com", FakeChat()) == "Shared."
+    assert fake_drive["shared"] == [("drv-p", "friend@example.com", "reader")]
+
+
+async def test_email_doc_downloads_and_sends_attachment(users, fake_drive, monkeypatch):
+    a, _ = users
+    d = await _doc(a, "Passport", "p")
+    sent = []
+
+    async def send_attachment(to_email, subject, name, data, mime):
+        sent.append((to_email, subject, name, data, mime))
+
+    monkeypatch.setattr(agent.outbound_email, "send_attachment", send_attachment)
+    _llm(monkeypatch, [[("email_doc", {
+        "doc_id": d.id,
+        "to_email": "friend@example.com",
+        "subject": "Your passport copy",
+    })], "Emailed."])
+    assert await agent.run_agent(a, "email passport to friend@example.com", FakeChat()) == "Emailed."
+    assert sent == [("friend@example.com", "Your passport copy", "Passport.pdf",
+                     b"bytes-of-drv-p", "application/pdf")]

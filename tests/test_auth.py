@@ -8,7 +8,7 @@ import pytest
 import respx
 from fastapi import FastAPI
 
-from app import auth
+from app.services import auth
 
 TOKEN_URL = "https://oauth2.googleapis.com/token"
 

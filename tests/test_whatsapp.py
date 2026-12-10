@@ -6,7 +6,9 @@ import httpx
 import pytest
 import respx
 
-from app import docs, drive, llm, main
+from app.services import docs
+from app.integrations import drive, llm
+from app import main
 from app.channels import Incoming, whatsapp
 from tests.fakes import FakeChat, FakeLLM
 

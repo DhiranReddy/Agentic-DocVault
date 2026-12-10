@@ -1,6 +1,6 @@
 from datetime import date
 
-from app import docs
+from app.services import docs
 
 
 async def _user(db, sub="s"):

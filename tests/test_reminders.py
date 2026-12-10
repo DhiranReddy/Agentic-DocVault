@@ -3,7 +3,8 @@ from datetime import date, timedelta
 import httpx
 import pytest
 
-from app import docs, main, reminders
+from app.services import docs, reminders
+from app import main
 from app.channels import Incoming
 from tests.fakes import FakeChat
 
@@ -90,7 +91,7 @@ async def test_whatsapp_only_user_without_template_not_marked_sent(db, chats):
 
 
 async def test_message_updates_last_seen(user, db, monkeypatch):
-    from app import agent
+    from app.services import agent
     await db.execute("update chat_identities set last_seen_at = now() - interval '3 days'")
 
     async def fake_agent(u, t, c):

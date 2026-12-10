@@ -2,7 +2,9 @@ import httpx
 import pytest
 import respx
 
-from app import agent, auth, drive, main, saving
+from app.services import agent, auth, saving
+from app.integrations import drive
+from app import main
 from app.channels import Incoming, telegram
 from tests.fakes import FakeChat
 

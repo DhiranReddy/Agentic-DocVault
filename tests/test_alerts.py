@@ -5,7 +5,7 @@ import logging
 
 import respx
 
-from app import alerts
+from app.integrations import alerts
 
 
 @respx.mock

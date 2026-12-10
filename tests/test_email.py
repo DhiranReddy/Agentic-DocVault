@@ -3,7 +3,8 @@ import base64
 import httpx
 import pytest
 
-from app import main, saving
+from app import main
+from app.services import saving
 from app.channels import Incoming
 from tests.fakes import FakeChat
 

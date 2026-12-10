@@ -7,9 +7,11 @@ import httpx
 import pytest
 import respx
 
-from app import auth, docs, drive, extract, importer, main
+from app.services import auth, docs, extract, importer
+from app.integrations import drive
+from app import main
 from app.channels import Incoming
-from app.extract import DocMeta
+from app.services.extract import DocMeta
 from tests.fakes import FakeChat
 
 TOKEN_URL = "https://oauth2.googleapis.com/token"

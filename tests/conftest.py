@@ -23,7 +23,7 @@ os.environ.setdefault("WHATSAPP_APP_SECRET", "wasecret")
 os.environ.setdefault("WHATSAPP_VERIFY_TOKEN", "waverify")
 
 import pytest
-from app import db as dbmod
+from app import database as dbmod
 
 TEST_DSN = os.environ.get("TEST_DATABASE_URL", "postgresql://localhost/docvault_test")
 
