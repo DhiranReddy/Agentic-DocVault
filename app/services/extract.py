@@ -11,8 +11,8 @@ import pypdfium2 as pdfium
 from PIL import Image
 from pypdf import PdfReader
 
-from app import llm
-from app.config import settings
+from app.integrations import llm
+from app.core.config import settings
 
 log = logging.getLogger(__name__)
 

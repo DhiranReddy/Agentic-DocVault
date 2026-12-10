@@ -1,7 +1,7 @@
 import httpx
 
 from app.channels import Incoming
-from app.config import settings
+from app.core.config import settings
 
 API = "https://api.telegram.org"
 

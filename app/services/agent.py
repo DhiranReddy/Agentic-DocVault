@@ -1,13 +1,15 @@
 import json
 import logging
 import mimetypes
+import re
 import time
 from datetime import date
 
-from app import docs, drive, extract, llm
+from app.services import docs, extract
+from app.integrations import drive, llm, outbound_email
 from app.channels import Chat
-from app.config import settings
-from app.extract import DocMeta
+from app.core.config import settings
+from app.services.extract import DocMeta
 
 log = logging.getLogger(__name__)
 
@@ -17,6 +19,7 @@ HISTORY_TURNS = 10
 CAP_REPLY = "I couldn't finish that, try asking more specifically."
 YES = {"yes", "y", "haan", "ha"}
 DELETE_CONFIRM_SECONDS = 300
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 # ponytail: in-memory; a restart just drops the pending delete, which is the safe direction
 _pending_delete: dict[int, tuple[int, float]] = {}  # user_id -> (doc_id, expires_at)
@@ -35,6 +38,9 @@ Rules:
   save_bundle creates or replaces one; send_bundle sends all of its documents.
 - Numbers like XXXX XXXX 1234 are masked on purpose; say the full number is in the attached document.
 - delete_doc doesn't delete by itself; the user is asked to confirm.
+- move_doc moves a document to a named Drive folder path. search_docs can filter by location.
+- share_doc creates a Google Drive permission for a recipient email.
+- email_doc downloads the document and sends it as an attachment.
 - Keep replies short; this is a chat app. Today's date is {today}."""
 
 
@@ -49,7 +55,8 @@ TOOLS = [
         "query": {"type": "string", "description": "words to search for"},
         "doc_type": {"type": "string", "enum": sorted(extract.DOC_TYPES)},
         "date_from": {"type": "string", "description": "YYYY-MM-DD"},
-        "date_to": {"type": "string", "description": "YYYY-MM-DD"}}, ["query"]),
+        "date_to": {"type": "string", "description": "YYYY-MM-DD"},
+        "location": {"type": "string", "description": "Drive folder path, such as Taxes/2026"}}, ["query"]),
     _fn("send_doc", "Send a document file to the user in this chat.", _ID, ["doc_id"]),
     _fn("read_doc", "Read a document's text to answer a question about what it says.", _ID, ["doc_id"]),
     _fn("list_recent", "List the most recently saved documents.",
@@ -60,6 +67,15 @@ TOOLS = [
     _fn("list_bundles", "List the user's saved bundles.", {}, []),
     _fn("rename_doc", "Rename a document.", {**_ID, "new_title": {"type": "string"}}, ["doc_id", "new_title"]),
     _fn("delete_doc", "Start deleting a document; the user must confirm with yes.", _ID, ["doc_id"]),
+    _fn("move_doc", "Move a document to a named folder in Google Drive.", {
+        **_ID, "location": {"type": "string", "description": "Destination folder path, such as Taxes/2026"}},
+        ["doc_id", "location"]),
+    _fn("share_doc", "Share a document directly with a person's Google account.", {
+        **_ID, "email": {"type": "string"}, "role": {"type": "string", "enum": ["reader", "commenter"]}},
+        ["doc_id", "email"]),
+    _fn("email_doc", "Email a document as an attachment.", {
+        **_ID, "to_email": {"type": "string"}, "subject": {"type": "string"}},
+        ["doc_id", "to_email"]),
 ]
 
 
@@ -81,14 +97,15 @@ async def _run_tool(user_id: int, chat: Chat, name: str, raw_args: str, touched:
         return {"error": "arguments were not valid JSON"}
     if name == "search_docs":
         rows = await docs.search_docs(user_id, str(args.get("query", "")), args.get("doc_type") or None,
-                                      _date(args.get("date_from")), _date(args.get("date_to")))
+                                      _date(args.get("date_from")), _date(args.get("date_to")),
+                                      args.get("location") or None)
         return {"results": [r.public() for r in rows]}
     if name == "list_recent":
         limit = max(1, min(int(args.get("limit") or 5), 10))
         return {"results": [r.public() for r in await docs.list_recent(user_id, limit)]}
     if name in ("save_bundle", "send_bundle", "list_bundles"):
         return await _bundle_tool(user_id, chat, name, args, touched)
-    if name not in {"send_doc", "read_doc", "rename_doc", "delete_doc"}:
+    if name not in {"send_doc", "read_doc", "rename_doc", "delete_doc", "move_doc", "share_doc", "email_doc"}:
         return {"error": f"unknown tool {name}"}
     try:
         doc = await docs.get_doc(user_id, int(args.get("doc_id")))
@@ -151,6 +168,30 @@ async def _doc_tool(user_id: int, chat: Chat, name: str, args: dict, doc: docs.D
         await drive.rename(user_id, doc.drive_file_id, extract.drive_name(meta, _ext(doc.mime), date.today()))
         await docs.rename_doc(user_id, doc.id, title)
         return {"status": "renamed", "title": title}
+    if name == "move_doc":
+        location = str(args.get("location", "")).strip()
+        if not location:
+            return {"error": "location is empty"}
+        normalized, folder_id = await drive.ensure_location(user_id, location)
+        await drive.move_file(user_id, doc.drive_file_id, normalized)
+        await docs.move_doc(user_id, doc.id, normalized, folder_id)
+        return {"status": "moved", "title": doc.title, "location": normalized}
+    if name == "share_doc":
+        email = str(args.get("email", "")).strip()
+        if not EMAIL_RE.fullmatch(email):
+            return {"error": "email is invalid"}
+        role = str(args.get("role", "reader"))
+        link = await drive.share_file(user_id, doc.drive_file_id, email, role)
+        return {"status": "shared", "title": doc.title, "email": email, "link": link}
+    if name == "email_doc":
+        email = str(args.get("to_email", "")).strip()
+        if not EMAIL_RE.fullmatch(email):
+            return {"error": "email is invalid"}
+        data = await drive.download(user_id, doc.drive_file_id)
+        subject = str(args.get("subject") or f"Document: {doc.title}").strip()
+        await outbound_email.send_attachment(
+            email, subject, f"{doc.title}{_ext(doc.mime)}", data, doc.mime or "application/octet-stream")
+        return {"status": "emailed", "title": doc.title, "email": email}
     _pending_delete[user_id] = (doc.id, time.time() + DELETE_CONFIRM_SECONDS)
     return {"status": "confirmation_required", "title": doc.title}
 

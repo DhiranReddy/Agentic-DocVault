@@ -2,6 +2,7 @@ import base64
 import hashlib
 import hmac
 import logging
+import re
 import secrets
 import time
 from collections import deque
@@ -11,9 +12,11 @@ from datetime import date
 from fastapi import BackgroundTasks, FastAPI, Header, Query, Request, Response
 from fastapi.responses import PlainTextResponse
 
-from app import agent, alerts, auth, db, drive, importer, reminders, saving
+from app.services import agent, auth, importer, reminders, saving
+from app.integrations import alerts, drive
+from app import database as db
 from app.channels import Chat, Incoming, email, telegram, whatsapp
-from app.config import settings
+from app.core.config import settings
 
 logging.basicConfig(level=logging.INFO)
 # httpx logs full URLs at INFO, and Telegram API URLs contain the bot token
@@ -37,6 +40,15 @@ CHATS: dict[str, type] = {"telegram": telegram.TelegramChat, "whatsapp": whatsap
 
 def chat_for(channel: str, external_id: str) -> Chat:
     return CHATS[channel](external_id)
+
+
+def location_hint(text: str | None) -> str:
+    if not text:
+        return ""
+    match = re.search(r"\b(?:save|put|store)\b.{0,30}\b(?:in|under|to)\s+(.+)$", text.strip(), re.I)
+    if not match:
+        match = re.search(r"\b(?:folder|location)\s*[:=]\s*(.+)$", text.strip(), re.I)
+    return drive.clean_location(match.group(1).strip()) if match else ""
 
 
 # ponytail: per-process rate limit; move to Postgres/Redis if you run more than one instance
@@ -79,7 +91,7 @@ async def handle(msg: Incoming, chat: Chat) -> None:
                 await chat.send_text(saving.TOO_BIG)
                 return
             await chat.send_text("Got it, saving…")
-            await saving.save_incoming_file(user_id, msg, chat)
+            await saving.save_incoming_file(user_id, msg, chat, location_hint(msg.caption))
             return
         text = (msg.text or "").strip()
         if not text:
@@ -220,7 +232,7 @@ async def handle_email(user_id: int, payload: dict) -> None:
             if len(data) > saving.MAX_FILE_BYTES:
                 await reply_to.send_text(f"{name}: {saving.TOO_BIG}")
                 continue
-            await saving.save_incoming_file(user_id, msg, chat)
+                await saving.save_incoming_file(user_id, msg, chat, location_hint(payload.get("Subject")))
     except Exception:
         log.exception("email for user %s failed", user_id)
         await reply_to.send_text("Something went wrong saving your email's attachments, please try again.")

@@ -2,7 +2,8 @@
 import hashlib
 import logging
 
-from app import docs, drive, extract, saving
+from app.services import docs, extract, saving
+from app.integrations import drive
 from app.channels import Chat
 
 log = logging.getLogger(__name__)

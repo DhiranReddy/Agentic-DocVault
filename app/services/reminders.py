@@ -3,8 +3,8 @@ from collections.abc import Callable
 from datetime import date
 
 from app.channels import Chat
-from app.config import settings
-from app.db import pool
+from app.core.config import settings
+from app.database import pool
 
 log = logging.getLogger(__name__)
 

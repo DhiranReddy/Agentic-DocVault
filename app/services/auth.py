@@ -10,8 +10,8 @@ from cryptography.fernet import Fernet
 from fastapi import APIRouter
 from fastapi.responses import HTMLResponse, RedirectResponse
 
-from app.config import settings
-from app.db import pool
+from app.core.config import settings
+from app.database import pool
 
 log = logging.getLogger(__name__)
 router = APIRouter()

@@ -28,6 +28,8 @@ class Settings:
     postmark_webhook_secret: str = ""
     google_api_key: str = ""
     google_app_id: str = ""
+    postmark_server_token: str = ""
+    postmark_from_email: str = ""
 
 
 settings = Settings(**{f.name: os.environ.get(f.name.upper(), "") for f in fields(Settings)})

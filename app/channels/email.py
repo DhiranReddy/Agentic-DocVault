@@ -1,7 +1,7 @@
 """Docs forwarded by email via Postmark inbound: <inbox>+<user code>@inbound.postmarkapp.com."""
 import base64
 
-from app.config import settings
+from app.core.config import settings
 
 SKIP_MIMES = {"application/pkcs7-signature", "application/x-pkcs7-signature", "text/calendar"}
 MAX_ATTACHMENTS = 10

@@ -5,7 +5,7 @@ import traceback
 
 import httpx
 
-from app.config import settings
+from app.core.config import settings
 
 THROTTLE_SECONDS = 60
 
