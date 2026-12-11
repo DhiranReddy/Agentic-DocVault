@@ -34,6 +34,7 @@ Copy `.env.example` to `.env` and fill it in. `.env` is git-ignored, so never co
 | Variable | Where it comes from |
 |---|---|
 | `DATABASE_URL` | Neon dashboard → Connection string, e.g. `postgresql://user:pass@ep-xxx.neon.tech/docvault?sslmode=require` |
+| `LOG_LEVEL` | Optional: `DEBUG`, `INFO` (default), `WARNING`, `ERROR`, or `CRITICAL` |
 | `TELEGRAM_BOT_TOKEN` | Telegram → [@BotFather](https://t.me/BotFather) → `/newbot` |
 | `TELEGRAM_BOT_USERNAME` | Your bot's username without the @, e.g. `DocVaultBot` (from BotFather) |
 | `TELEGRAM_WEBHOOK_SECRET` | Any random string you make up: `python3 -c "import secrets; print(secrets.token_urlsafe(32))"` |
@@ -139,6 +140,14 @@ to a trusted ingress that overwrites these headers, or configure Uvicorn to trus
 your proxy addresses. The Content Security Policy limits framing, base URLs, and plugins
 but does not restrict scripts, so Google Picker and the API documentation continue to
 work; it is not a full script-level XSS defense.
+
+Logs are JSON lines on stdout, starting with `level` and a UTC `timestamp`. HTTP requests
+receive an `X-Request-ID` used to correlate background work. Logs omit request bodies,
+query strings, document contents, filenames, recipients, and exception messages; stack
+frames contain function names and line numbers only. Third-party log messages are replaced
+with a generic event to avoid leaking provider data. Uvicorn access logging is disabled
+in the Docker command in favor of these request logs. Configure log retention in your
+hosting platform. Optional admin Telegram alerts use the same sanitized format.
 
 1. Create a web service from this repo with the Dockerfile, and add every variable from `.env`.
 2. Set `PUBLIC_BASE_URL` to the service URL. Update the Google redirect URI and the API-key referrer, then run the `setWebhook` command again.
