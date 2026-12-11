@@ -513,3 +513,16 @@ async def test_pending_delete_is_stored_so_any_server_can_confirm_it(users, fake
     _llm(monkeypatch, ["Okay."])
     await agent.run_agent(a, "yes", FakeChat())
     assert await docs.get_doc(a, d.id) is not None and not await _pending(a)
+
+
+async def test_llm_extra_body_sent_on_every_call(users, fake_drive, monkeypatch):
+    # e.g. NVIDIA's switch that stops "thinking" models from spending seconds before each answer
+    import dataclasses
+    from app.integrations import llm as llm_module
+    a, _ = users
+    body = '{"chat_template_kwargs": {"enable_thinking": false}}'
+    monkeypatch.setattr(llm_module, "settings", dataclasses.replace(llm_module.settings, llm_extra_body=body))
+    fake = _llm(monkeypatch, [[("list_recent", {})], "Nothing yet.", '{"ok": 1}'])
+    await agent.run_agent(a, "what do I have", FakeChat())
+    await llm_module.json_call("say ok")
+    assert [r.get("extra_body") for r in fake.sent] == [json.loads(body)] * 3

@@ -260,6 +260,7 @@ uv run python -c "import secrets; print(secrets.token_urlsafe(32))"
 | `LLM_BASE_URL` | `https://integrate.api.nvidia.com/v1` | Any OpenAI-compatible endpoint |
 | `LLM_MODEL` | — | **Required.** A model that supports tool calling |
 | `LLM_VISION_MODEL` | — | **Required.** A model that accepts images (photos and scanned PDFs) |
+| `LLM_EXTRA_BODY` | — | Optional JSON added to every LLM request. For NVIDIA Nemotron models use `{"chat_template_kwargs": {"enable_thinking": false}}`: without it they "think" for about 8 s before each answer |
 | `OPERATOR_NAME` | — | Person or company shown on `/privacy` and `/terms` |
 | `CONTACT_EMAIL` | — | Support address shown on the public pages |
 | `ADMIN_TELEGRAM_CHAT_ID` | — | Your Telegram chat ID; server errors are sent there (at most one a minute). Ask [@userinfobot](https://t.me/userinfobot) |

@@ -74,6 +74,9 @@ class Settings:
     llm_base_url: str = _plain("LLM_BASE_URL", "https://integrate.api.nvidia.com/v1")
     llm_model: str = _plain("LLM_MODEL")  # must support tool calling
     llm_vision_model: str = _plain("LLM_VISION_MODEL")  # must accept images
+    # Optional JSON merged into every request, e.g. {"chat_template_kwargs": {"enable_thinking": false}}
+    # turns off "thinking" on NVIDIA's Nemotron models (8 s -> under 1 s per call).
+    llm_extra_body: str = _plain("LLM_EXTRA_BODY")
     llm_api_key: str = _secret("LLM_API_KEY", "llm.api_key")
 
     # -- whatsapp (optional) --

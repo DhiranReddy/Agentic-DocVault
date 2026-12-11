@@ -215,7 +215,7 @@ async def _loop(user_id: int, chat: Chat, messages: list, touched: dict[str, set
 
 async def _tool_loop(client: Client, schemas: dict, tools: list, messages: list) -> str:
     for _ in range(MAX_ROUNDS):
-        resp = await llm.client().chat.completions.create(model=settings.llm_model, messages=messages, tools=tools)
+        resp = await llm.chat(model=settings.llm_model, messages=messages, tools=tools)
         m = resp.choices[0].message
         if not m.tool_calls:
             return (m.content or "").strip() or "Sorry, I didn't get that. Could you rephrase?"
