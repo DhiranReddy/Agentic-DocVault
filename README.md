@@ -1,6 +1,77 @@
 # DocVault
 
-A chat bot that saves the documents you forward it into **your own Google Drive**, and sends them back when you ask in plain words ("electricity bill", "my passport").
+[![CI](https://github.com/DhiranReddy/Agentic-DocVault/actions/workflows/ci.yml/badge.svg)](https://github.com/DhiranReddy/Agentic-DocVault/actions/workflows/ci.yml)
+
+A chat bot that files the documents you forward it in **your own Google Drive**, and sends them back when you
+ask in plain words ("electricity bill", "my passport").
+
+## Contents
+
+1. [Overview](#overview)
+2. [Architecture](#architecture)
+3. [Project structure](#project-structure)
+4. [Prerequisites](#prerequisites)
+5. [Local setup](#local-setup)
+6. [Configuration](#configuration)
+7. [Usage](#usage)
+8. [Testing](#testing)
+9. [Deployment](#deployment)
+10. [Operations](#operations)
+11. [Security and privacy](#security-and-privacy)
+12. [Launch checklist](#launch-checklist)
+13. [Troubleshooting](#troubleshooting)
+14. [Further reading](#further-reading)
+
+---
+
+## Overview
+
+End users don't install anything. They message the bot on Telegram or WhatsApp, connect their Google Drive
+once, and then:
+
+- **Save:** forward any document or photo. The AI names it, picks a folder under `DocVault/` in their Drive,
+  uploads it, and indexes it for search.
+- **Find:** ask in plain words, and the bot sends the file back. It handles follow-ups ("the older one",
+  "both of them").
+- **Ask:** "what's my car insurance policy number?" is answered from the document, with the file attached.
+- **Organise:** rename, move, delete (with confirmation), and save named bundles ("my Visa documents").
+- **Share:** share in Drive or email documents, but only after the user approves the exact draft in chat.
+- **Remember:** get reminders 30, 7 and 1 days before a document expires or a bill is due.
+- **Import:** pick files already in Drive, or forward documents by email.
+
+Telegram is live. WhatsApp is phase 2 and needs Meta business verification.
+
+## Architecture
+
+```text
+ Telegram / WhatsApp / Postmark email
+                 │  webhooks (verified: secret header, HMAC signature or basic auth)
+                 ▼
+ ┌───────────────────────────── FastAPI app ─────────────────────────────┐
+ │  dedupe update → store job in Postgres → run in background            │
+ │                                                                       │
+ │  chat handler ──► save pipeline: extract text / vision → AI metadata  │
+ │       │                           → AI folder choice → Drive upload   │
+ │       └────────► agent: LLM + tools over a private in-process MCP     │
+ │                  session (search, send, read, rename, move, delete,   │
+ │                  bundles, share/email drafts that need approval)      │
+ └───────┬───────────────────────┬──────────────────────┬────────────────┘
+         ▼                       ▼                      ▼
+   PostgreSQL              Google Drive API      OpenAI-compatible LLM
+   (index, jobs,           (the user's files,    (text + vision models)
+    rate limits)            drive.file scope)
+```
+
+- **Stack:** Python 3.13, FastAPI, asyncpg and PostgreSQL (Neon works well), httpx, and the OpenAI SDK
+  against any compatible endpoint.
+- **Search:** Postgres full-text search plus trigram similarity for typos. There are no embeddings.
+- **Agent tools:** discovered and called over a private, in-process MCP session (the official SDK's
+  `MCPServer`).
+  - Each conversation is bound to its own trusted user and chat, and no public MCP endpoint is exposed.
+  - Tool arguments are checked against their schemas, but the model can still pick the wrong tool.
+- **Durable jobs:** incoming messages, emails and imports are stored in Postgres before they run, so a
+  restart doesn't lose them (see [Operations](#operations)).
+- **Storage:** file bytes are never kept. They go straight to the user's Drive.
 
 ## Project structure
 
@@ -8,99 +79,94 @@ A chat bot that saves the documents you forward it into **your own Google Drive*
 app/
   main.py                 FastAPI app, webhooks, and chat orchestration
   pages.py                Public home, privacy policy, and terms pages
-  core/                   Runtime configuration and shared application settings
+  core/                   Settings, structured logging, security headers
   database/               PostgreSQL pool and ordered SQL migrations
-  services/               Authentication, document, extraction, jobs, and chat use cases
-  integrations/           Google Drive, LLM, email, and alert provider clients
+  services/               Auth, documents, extraction, filing, agent, jobs, reminders
+  integrations/           Google Drive, LLM, email, and admin-alert clients
   channels/               Telegram, WhatsApp, and inbound-email adapters
-tests/                    Automated tests and test helpers
+config/                   Local secrets file, config.yaml (git-ignored)
 scripts/                  Operational checks (search accuracy, reply time)
-docs/                     Design specifications and project notes
+tests/                    Automated tests and test helpers
+docs/                     Design specification and implementation plan
 .github/workflows/ci.yml  Tests against Postgres and a Docker build on every push
+Dockerfile                Production image
 ```
 
-The repository is backend-only. End users don't install anything: they message the bot in Telegram or
-WhatsApp. The server also serves a small public home page (`/`), privacy policy (`/privacy`) and terms
-(`/terms`), which Google requires before the sign-in screen can be published.
+## Prerequisites
 
-- Telegram works now. WhatsApp is phase 2.
-- Python + FastAPI + Neon Postgres. The AI model can be any OpenAI-compatible endpoint (NVIDIA's free API during development).
-- Chat tools are discovered and invoked over a private in-process MCP session using the
-  official SDK's `MCPServer` (formerly FastMCP). Each conversation binds its own trusted
-  user and chat context; no public MCP endpoint is exposed. Tool schemas are validated
-  before calls, but the model's choice of tool is not guaranteed to be semantically correct.
-  Sharing and email still require explicit approval in the originating chat.
-- Design: [docs/superpowers/specs/2026-12-08-docvault-design.md](docs/superpowers/specs/2026-12-08-docvault-design.md)
-
-## 1. Environment variables
-
-Copy `.env.example` to `.env` and fill it in. `.env` is git-ignored, so never commit it.
-
-| Variable | Where it comes from |
+| Requirement | Notes |
 |---|---|
-| `DATABASE_URL` | Neon dashboard → Connection string, e.g. `postgresql://user:pass@ep-xxx.neon.tech/docvault?sslmode=require` |
-| `LOG_LEVEL` | Optional: `DEBUG`, `INFO` (default), `WARNING`, `ERROR`, or `CRITICAL` |
-| `TELEGRAM_BOT_TOKEN` | Telegram → [@BotFather](https://t.me/BotFather) → `/newbot` |
-| `TELEGRAM_BOT_USERNAME` | Your bot's username without the @, e.g. `DocVaultBot` (from BotFather) |
-| `TELEGRAM_WEBHOOK_SECRET` | Any random string you make up: `python3 -c "import secrets; print(secrets.token_urlsafe(32))"` |
-| `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | Google Cloud OAuth client, see step 2 |
-| `PUBLIC_BASE_URL` | The public https URL of this server, no trailing slash, e.g. `https://abc.trycloudflare.com` |
-| `FERNET_KEY` | Encrypts users' Drive tokens. Generate once and **never change it**, or every user has to reconnect: `uv run python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"` |
-| `LLM_BASE_URL` | NVIDIA: `https://integrate.api.nvidia.com/v1` |
-| `LLM_API_KEY` | [build.nvidia.com](https://build.nvidia.com) → Get API key |
-| `LLM_MODEL` | A catalog model that supports **tool calling** (the fetch agent) |
-| `LLM_VISION_MODEL` | A catalog model that accepts **images** (reads photos and scanned PDFs) |
-| `WHATSAPP_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID`, `WHATSAPP_APP_SECRET` | Phase 2: Meta developer app → WhatsApp → API Setup (a permanent token comes from a System User) |
-| `WHATSAPP_VERIFY_TOKEN` | Phase 2: any random string, entered again in Meta's webhook settings |
-| `WHATSAPP_DISPLAY_NUMBER` | Phase 2: the bot's WhatsApp number, digits only with country code, e.g. `919876543210` |
-| `WHATSAPP_REMINDER_TEMPLATE` | Optional. Name of a Meta-approved template with one body variable, e.g. "Reminder from DocVault: {{1}}". Without it, WhatsApp-only users get reminders only within 24 hours of their last message |
-| `CRON_SECRET` | Any random string. Your scheduler sends it to `/cron/daily` (see Deploy) |
-| `ADMIN_TELEGRAM_CHAT_ID` | Optional. Your own Telegram chat ID; server errors get sent there (at most one a minute). Find it by messaging [@userinfobot](https://t.me/userinfobot) |
-| `GOOGLE_API_KEY`, `GOOGLE_APP_ID` | For `/import` (step 2) |
-| `POSTMARK_INBOUND_ADDRESS`, `POSTMARK_WEBHOOK_SECRET` | For forwarding docs by email (see Email) |
-| `POSTMARK_SERVER_TOKEN`, `POSTMARK_FROM_EMAIL` | Optional; enables outbound document email from chat |
-| `OPERATOR_NAME` | Who runs the service (person or company), shown on the privacy and terms pages |
-| `CONTACT_EMAIL` | Support address shown on the public pages; Google's consent screen asks for one too |
-| `FORWARDED_ALLOW_IPS` | Docker only. Proxy addresses whose `X-Forwarded-*` headers are trusted (default `127.0.0.1`); see Deploy |
+| Python 3.13 and [uv](https://docs.astral.sh/uv/) | `pip install -r requirements.txt` also works |
+| PostgreSQL 14+ | Local or hosted, e.g. [Neon](https://neon.tech). The `pg_trgm` extension must be available |
+| A Telegram bot | [@BotFather](https://t.me/BotFather) → `/newbot` |
+| A Google Cloud project | OAuth client and Drive API; see [Google Cloud setup](#3-google-cloud-setup) |
+| An OpenAI-compatible LLM | It needs one model that supports tool calling and one that accepts images |
+| A public HTTPS URL | Telegram only calls HTTPS webhooks. Locally, use `cloudflared` or `ngrok` |
 
-## 2. Google Cloud setup (one time)
+## Local setup
 
-1. [console.cloud.google.com](https://console.cloud.google.com) → create a project.
-2. APIs & Services → Library → enable **Google Drive API**.
-3. OAuth consent screen → External → add scopes `openid`, `email`, `.../auth/drive.file`. While it's in **Testing**, add your own Google account (and your testers') as test users.
-4. Credentials → Create OAuth client ID → **Web application** → Authorized redirect URI: `$PUBLIC_BASE_URL/auth/google/callback`.
-5. Copy the client ID and secret into `.env`.
-
-For `/import` (picking files already in Drive):
-
-6. APIs & Services → Library → enable **Google Picker API**.
-7. Credentials → Create credentials → **API key**. Restrict it to *HTTP referrers* `$PUBLIC_BASE_URL/*` and to the Google Picker API. That's `GOOGLE_API_KEY`.
-8. `GOOGLE_APP_ID` is the **project number** (Cloud console home page → Project info).
-
-`drive.file` means the app can only see files it created itself, plus the ones you pick in `/import`. Because of that, Google doesn't require a security audit before you publish.
-
-## 3. Run locally
+### 1. Install
 
 ```bash
+git clone https://github.com/DhiranReddy/Agentic-DocVault.git
+cd Agentic-DocVault
 uv sync
-set -a; source .env; set +a
+```
+
+### 2. Create the database
+
+Create the database yourself. The app never creates databases, only tables.
+
+```bash
+createdb docvault
+psql -d docvault -c "create extension if not exists pg_trgm"   # only if the app's DB user can't create extensions
+```
+
+Migrations run automatically each time the server starts (see [Database migrations](#database-migrations)).
+
+### 3. Google Cloud setup
+
+1. In [console.cloud.google.com](https://console.cloud.google.com), create a project.
+2. Go to **APIs & Services → Library** and enable the **Google Drive API**.
+3. Set up the **OAuth consent screen**: choose **External** and add the scopes `openid`, `email` and
+   `.../auth/drive.file`. While it's in **Testing**, add yourself and your testers as test users.
+4. Go to **Credentials → Create OAuth client ID → Web application** and set the authorized redirect URI to
+   `$PUBLIC_BASE_URL/auth/google/callback`.
+5. Put the client ID in `.env` (`GOOGLE_CLIENT_ID`) and the client secret in `config/config.yaml`.
+
+To support `/import` (picking files already in Drive):
+
+6. Enable the **Google Picker API**.
+7. Go to **Credentials → Create credentials → API key**. Restrict it to *HTTP referrers*
+   `$PUBLIC_BASE_URL/*` and to the Google Picker API. This is `google.api_key`.
+8. `GOOGLE_APP_ID` is the **project number**, shown under Project info on the console home page.
+
+`drive.file` lets the app see only the files it created plus the ones the user picks in `/import`. Because of
+that, Google doesn't require a security assessment.
+
+### 4. Configure
+
+```bash
+cp .env.example .env    # non-secret settings
+```
+
+Create `config/config.yaml` for the secrets, using the template in [Configuration](#configuration), and fill
+in both files. Only the database URL is needed for the server to start.
+
+### 5. Run
+
+```bash
 uv run uvicorn app.main:app --reload --port 8000
 ```
 
-Create the Postgres database yourself (for example `createdb docvault`) and point `DATABASE_URL` at it.
-Every time the server starts, it applies any migrations in `app/database/migrations/` that haven't run on
-that database yet, in order, so tables are created and upgraded automatically.
-Alternatively, `pip install -r requirements.txt` installs the pinned direct runtime and test
-dependencies. After dependency changes, run `uv lock --upgrade` and update the direct pins in
-`requirements.txt` to match `uv.lock`.
-
-Telegram needs a public https URL. In another terminal:
+In another terminal, expose the server over HTTPS:
 
 ```bash
 cloudflared tunnel --url http://localhost:8000     # or: ngrok http 8000
 ```
 
-Put the printed URL in `PUBLIC_BASE_URL` (and in the Google redirect URI), restart the server, then register the webhook:
+Set `PUBLIC_BASE_URL` in `.env` to the printed URL, add the same URL to the Google redirect URI, and restart
+the server. Then register the Telegram webhook, substituting your bot token and webhook secret:
 
 ```bash
 curl "https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/setWebhook" \
@@ -108,17 +174,106 @@ curl "https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/setWebhook" \
   --form-string "secret_token=$TELEGRAM_WEBHOOK_SECRET"
 ```
 
-## 4. Try it
+Check that `http://localhost:8000/healthz` returns `{"ok": true}`.
 
-1. Message your bot. It replies with a "Connect here" link. Sign in with Google and leave the Google Drive box ticked.
-2. The page says "Almost done". Tap **Finish in Telegram**, which sends a one-time code from your own chat, and the bot says "Connected!". (This step stops someone from forwarding you their sign-in link and getting your documents.)
-3. Forward it a PDF bill and a phone photo of a document.
-4. The AI chooses a folder under `DocVault` using the document, your instructions, and existing indexed folders.
-   The bot tells you the saved location. If it cannot choose, it asks you for a folder before saving.
-5. Ask "electricity bill" and the file comes back. Try "rename it to Power Bill", then "delete it" → "yes".
-6. `/deleteaccount` removes everything DocVault stored. Your Drive files stay.
+### 6. Try it
 
-## 5. Commands
+1. Message your bot. It replies with a **Connect** link. Sign in with Google and leave the Google Drive box ticked.
+2. The page says "Almost done". Tap **Finish in Telegram**, which sends a one-time code from your own chat,
+   and the bot says "Connected!". This stops someone who is forwarded your sign-in link from getting your
+   documents.
+3. Forward a PDF bill and a phone photo of a document. The bot tells you where each one was saved.
+4. Ask "electricity bill" and the file comes back. Try "rename it to Power Bill", then "delete it" and reply "yes".
+5. `/deleteaccount` removes everything DocVault stored. Your Drive files stay.
+
+## Configuration
+
+Settings come from four places. If a value is set in more than one, the first one here wins:
+
+| Priority | Source | Used for |
+|---|---|---|
+| 1 | Environment variables | Production and Docker; can set **any** setting, including secrets |
+| 2 | `.env` in the folder the server starts in | Local development (copy [`.env.example`](.env.example)) |
+| 3 | `config/config.yaml` | Secrets only |
+| 4 | Defaults in [`app/core/config.py`](app/core/config.py) | Everything that isn't a secret |
+
+- **Git and Docker:** `config/config.yaml` and `.env` are git-ignored and never copied into the Docker image.
+- **Unset values:** a blank value counts as not set, and so does a value wrapped in `"<...>"`, which is a
+  placeholder. Replace the whole value, brackets included.
+- **YAML mistakes:** a misspelled section or key, or a non-secret setting in the YAML, stops the server at
+  startup with an error naming it.
+- **Other file locations:** `CONFIG_FILE` and `ENV_FILE` point at a different secrets file or `.env`. Setting
+  either to an empty string turns that file off.
+
+At startup the server logs a `setting_missing` event for each required setting that is empty. The event
+names the setting, never its value. Only a missing database URL stops the server. Anything else is a
+warning, and the features that need it won't work until it's set.
+
+### Secrets: `config/config.yaml`
+
+```yaml
+database:
+  url: "postgresql://user:password@localhost:5432/docvault"   # DATABASE_URL (required)
+
+security:
+  fernet_key: ""        # FERNET_KEY (required): encrypts Drive tokens; generate once, never change
+  cron_secret: ""       # CRON_SECRET (required): sent as X-Cron-Secret to POST /cron/daily
+
+telegram:
+  bot_token: ""         # TELEGRAM_BOT_TOKEN (required): from @BotFather
+  webhook_secret: ""    # TELEGRAM_WEBHOOK_SECRET (required): letters, digits, _ and - only
+
+google:
+  client_secret: ""     # GOOGLE_CLIENT_SECRET (required)
+  api_key: ""           # GOOGLE_API_KEY: for /import, restricted to the Picker API and $PUBLIC_BASE_URL/*
+
+llm:
+  api_key: ""           # LLM_API_KEY (required)
+
+whatsapp:               # optional
+  token: ""             # WHATSAPP_TOKEN: permanent System User token
+  app_secret: ""        # WHATSAPP_APP_SECRET: Meta app → Settings → Basic
+  verify_token: ""      # WHATSAPP_VERIFY_TOKEN: random string, also entered in Meta
+
+postmark:               # optional
+  webhook_secret: ""    # POSTMARK_WEBHOOK_SECRET: URL-safe random string
+  server_token: ""      # POSTMARK_SERVER_TOKEN: enables outbound email
+```
+
+Generate the random values once:
+
+```bash
+# FERNET_KEY: never change it after users connect, or they must all reconnect Google Drive
+uv run python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+# CRON_SECRET, TELEGRAM_WEBHOOK_SECRET, WHATSAPP_VERIFY_TOKEN, POSTMARK_WEBHOOK_SECRET
+uv run python -c "import secrets; print(secrets.token_urlsafe(32))"
+```
+
+### Settings: environment variables or `.env`
+
+| Variable | Default | Description |
+|---|---|---|
+| `LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR` or `CRITICAL` |
+| `PUBLIC_BASE_URL` | — | **Required.** Public https URL of the server, no trailing slash |
+| `TELEGRAM_BOT_USERNAME` | — | **Required.** Bot username without the `@` |
+| `GOOGLE_CLIENT_ID` | — | **Required.** Google Cloud OAuth client ID |
+| `LLM_BASE_URL` | `https://integrate.api.nvidia.com/v1` | Any OpenAI-compatible endpoint |
+| `LLM_MODEL` | — | **Required.** A model that supports tool calling |
+| `LLM_VISION_MODEL` | — | **Required.** A model that accepts images (photos and scanned PDFs) |
+| `OPERATOR_NAME` | — | Person or company shown on `/privacy` and `/terms` |
+| `CONTACT_EMAIL` | — | Support address shown on the public pages |
+| `ADMIN_TELEGRAM_CHAT_ID` | — | Your Telegram chat ID; server errors are sent there (at most one a minute). Ask [@userinfobot](https://t.me/userinfobot) |
+| `GOOGLE_APP_ID` | — | For `/import`: the Cloud project **number** |
+| `WHATSAPP_PHONE_NUMBER_ID` | — | For WhatsApp: Meta app → WhatsApp → API Setup |
+| `WHATSAPP_DISPLAY_NUMBER` | — | For WhatsApp: digits with country code, e.g. `919876543210` |
+| `WHATSAPP_REMINDER_TEMPLATE` | — | Optional approved template with one body variable. Without it, WhatsApp-only users get reminders only within 24 hours of their last message |
+| `POSTMARK_INBOUND_ADDRESS` | — | For email in: `abc123@inbound.postmarkapp.com` |
+| `POSTMARK_FROM_EMAIL` | — | For email out: a verified sender |
+| `FORWARDED_ALLOW_IPS` | `127.0.0.1` | Docker only, read by Uvicorn: proxies whose `X-Forwarded-*` headers are trusted. See [Reverse proxy](#reverse-proxy) |
+
+## Usage
+
+### Chat commands
 
 | Send | What happens |
 |---|---|
@@ -138,105 +293,215 @@ curl "https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/setWebhook" \
 
 To show these in Telegram's menu, register them with BotFather (`/setcommands`).
 
-Government ID and card numbers (Aadhaar, PAN, passport, 16-digit cards) are masked to their last 4 digits before anything is stored. The AI model reads the full document, but only the masked copy goes in the database.
+### Filing
 
-## 6. Deploy
+The AI picks a folder inside `DocVault` from:
 
-The `Dockerfile` works on Render, Fly and Railway. They all set `$PORT`.
+- the masked document description and a text excerpt;
+- the user's recent chat messages;
+- the names of the user's existing indexed folders.
 
-The app adds security headers to HTTP responses, including HSTS for HTTPS requests.
-The Docker image trusts `X-Forwarded-*` headers only from `FORWARDED_ALLOW_IPS` (default
-`127.0.0.1`). Behind a platform proxy, set it to the proxy's addresses, or to `*` only when that proxy
-overwrites these headers and is the sole way to reach the container (true on Render, Fly and Railway).
-Otherwise the app sees `http` instead of `https` and skips HSTS.
-**Upgrading an existing deploy:** add `FORWARDED_ALLOW_IPS=*`, which the image used to hard-code.
-The Content Security Policy limits framing, base URLs, and plugins
-but does not restrict scripts, so Google Picker and the API documentation continue to
-work; it is not a full script-level XSS defense.
+It can reuse a folder or suggest a new one. If it can't choose for a chat upload, the bot asks. Reply with a
+folder path, `.` for the root, or `/cancel` within 15 minutes; nothing is uploaded until then. If no folder
+can be chosen for an emailed attachment, send the file in chat instead.
 
-Logs are JSON lines on stdout, starting with `level` and a UTC `timestamp`. HTTP requests
-receive an `X-Request-ID` used to correlate background work. Logs omit request bodies,
-query strings, document contents, filenames, recipients, and exception messages; stack
-frames contain function names and line numbers only. Third-party log messages are replaced
-with a generic event to avoid leaking provider data. Uvicorn access logging is disabled
-in the Docker command in favor of these request logs. Configure log retention in your
-hosting platform. Optional admin Telegram alerts use the same sanitized format.
+### Sharing and email approval
 
-Incoming messages, forwarded emails and Drive imports are stored as jobs in Postgres before they run,
-and deleted when they finish. If the server restarts mid-job, the job is retried about 10 minutes
-later (up to 3 attempts), so a retried message can occasionally get a late or repeated reply.
-The per-user rate limit (30 messages a minute) is also kept in Postgres, so it holds across instances.
+The bot shows a preview in the same Telegram or WhatsApp chat before anything is sent:
 
-1. Create a web service from this repo with the Dockerfile, and add every variable from `.env`.
-2. Set `PUBLIC_BASE_URL` to the service URL. Update the Google redirect URI and the API-key referrer, then run the `setWebhook` command again.
-3. Call the daily job once a day. On Render, add a Cron Job (`0 3 * * *`); anywhere else, use GitHub Actions or cron-job.org:
-   ```bash
-   curl -X POST "$PUBLIC_BASE_URL/cron/daily" -H "X-Cron-Secret: $CRON_SECRET"
-   ```
-   It sends reminders and clears out expired sign-in links.
-4. Before real users, switch `LLM_*` to a paid endpoint. NVIDIA's free catalog is for evaluation only. Any OpenAI-compatible provider works; only the env vars change. Pick one whose terms say API data isn't used for training, since the privacy page promises that.
+- **What it shows:** the recipient, the message, and up to 10 selected documents. Email previews include
+  the subject; Drive sharing previews show the access level.
+- **Approving:** reply **yes** to approve exactly that draft, or **no** to cancel. To change it, cancel and
+  make a new request. Drafts expire after 15 minutes.
+- **Limits:** email attachments are limited to 7 MiB in total. Drive sharing sends a separate Google
+  notification for each document.
+- **Unconfirmed deliveries:** if a delivery can't be confirmed, check with the recipient or in Drive before
+  trying again.
 
-**Database changes:** add a new file `app/database/migrations/NNN_description.sql`. It runs once, in order, at startup. Never edit a file that has already run.
+### Email (Postmark)
 
-## Launch checklist
+Inbound email uses [Postmark](https://postmarkapp.com). It's free at low volume and doesn't need your own domain.
 
-To open the bot to the public:
+1. In Postmark, go to **Servers → your server → Inbound** and copy the inbound address into
+   `POSTMARK_INBOUND_ADDRESS`.
+2. Set the inbound webhook URL to `https://postmark:<postmark.webhook_secret>@<your host>/webhooks/email`.
+3. In the chat, `/email` gives each user a personal address (`abc123+<code>@inbound.postmarkapp.com`).
+   Attachments emailed there are saved; inline logos are skipped.
 
-1. **Domain.** Point a domain you own at the service and set `PUBLIC_BASE_URL` to it. Set `OPERATOR_NAME`
-   and `CONTACT_EMAIL`, then check `/`, `/privacy` and `/terms`, and have someone qualified review the
-   privacy and terms text for your situation.
-2. **Google.** While the OAuth consent screen is in *Testing*, only listed test users (up to 100) can sign
-   in and their Drive access expires after 7 days. On the consent screen, add the home page, privacy
-   policy and terms URLs, the logo, and the domain (verified in Search Console), then **Publish app** and
-   submit for brand verification. `drive.file` doesn't need a security assessment.
-3. **Telegram.** In BotFather, set the description, about text, profile photo and commands (`/setcommands`).
-   Share `https://t.me/<bot username>` or the button on your home page.
-4. **WhatsApp.** Complete Meta business verification, add a production number with an approved display
-   name, use a permanent System User token, and get the reminder template approved. The home page shows
-   a WhatsApp button once `WHATSAPP_TOKEN` and `WHATSAPP_DISPLAY_NUMBER` are set.
-5. **Email (optional).** Request Postmark account approval to send to any address.
-6. **Operations.** Monitor `/healthz` for uptime, keep Neon backups (point-in-time restore), and set log retention.
-7. **Check the success criteria** with real test users, using `scripts/check_success.py`:
-   - `search cases.json`: does the right document rank first for at least 80% of real queries?
-   - `latency logs.jsonl`: are text replies under 5 s (p50) and 10 s (p95)? Export the app logs first.
+For outbound email, set `postmark.server_token` and `POSTMARK_FROM_EMAIL` (a verified sender). Users can then
+ask, for example, "email my passport to friend@example.com".
 
-   The script's docstring shows the `cases.json` format.
+### WhatsApp (phase 2)
 
-## Email
+Once Meta approves your business verification:
 
-Uses [Postmark](https://postmarkapp.com) inbound, which is free for low volume and needs no domain of your own.
+1. In your Meta app, go to **WhatsApp → Configuration**.
+2. Set the webhook URL to `$PUBLIC_BASE_URL/webhooks/whatsapp` and the verify token to
+   `whatsapp.verify_token`.
+3. Subscribe to `messages`.
 
-1. Postmark → Servers → your server → Inbound. Copy the inbound address (`abc123@inbound.postmarkapp.com`) into `POSTMARK_INBOUND_ADDRESS`.
-2. Set the inbound webhook URL to `https://postmark:$POSTMARK_WEBHOOK_SECRET@<your host>/webhooks/email`.
-3. In the chat, send `/email` to get your personal address (`abc123+<code>@inbound.postmarkapp.com`). Forward bills there and the attachments are saved; inline logos are skipped.
+Someone who signs in with the same Google account on Telegram and WhatsApp sees the same documents in both.
 
-For outbound email, set `POSTMARK_SERVER_TOKEN` to the server API token and `POSTMARK_FROM_EMAIL` to a verified sender. Then ask the bot, for example: `email my passport to friend@example.com`.
+## Testing
 
-The bot previews the recipient, message, and up to 10 selected documents in the originating
-Telegram or WhatsApp chat. Email previews include the subject; Drive previews show the access
-level. Reply **yes** to approve exactly that draft or **no** to cancel. To change it, cancel
-and make a new request. Drafts expire after 15 minutes. Email attachments are limited to
-7 MiB total. Drive sharing sends a separate Google notification for each document. If a
-delivery cannot be confirmed, check with the recipient or Drive before trying again.
-
-The AI drafts the message and selects documents based on the chat request; no external delivery
-happens before approval. Folder selection also uses an AI model: it receives the masked document
-description and text excerpt, recent user chat messages, and the user's existing indexed folder
-names. It can reuse a folder or suggest a new one inside `DocVault`; the `drive.file` scope does
-not expose arbitrary Drive folders. If selection fails for a chat upload, reply with only a folder
-path, `.` for the root, or `/cancel` within 15 minutes. No file is uploaded until then. For an
-email attachment whose folder cannot be chosen, send the file in chat to select a folder.
-
-## WhatsApp (phase 2)
-
-Once Meta approves your business verification: Meta app → WhatsApp → Configuration → Webhook URL `$PUBLIC_BASE_URL/webhooks/whatsapp`, verify token = `WHATSAPP_VERIFY_TOKEN`, subscribe to `messages`. A user who signs in with the same Google account on Telegram and WhatsApp sees the same documents in both.
-
-## Tests
-
-Tests need a local Postgres database named `docvault_test` (`createdb docvault_test`), or set `TEST_DATABASE_URL`.
+The tests need a Postgres database named `docvault_test`. Create it yourself, or point `TEST_DATABASE_URL` at
+another one.
 
 ```bash
+createdb docvault_test
 uv run pytest
 ```
 
-GitHub Actions runs the same tests against Postgres, and builds the Docker image, on every push and pull request.
+The tests ignore your `.env` and `config/config.yaml`. GitHub Actions runs the same suite against a throwaway
+Postgres, and builds the Docker image, on every push and pull request.
+
+## Deployment
+
+The `Dockerfile` builds a production image that runs on any container host, such as Fly, Railway, Render or
+Cloud Run. The host provides `$PORT`.
+
+1. **Database.** Create the production database (and `pg_trgm`, if the app user can't create extensions).
+2. **Configuration.** Provide every secret and setting from [Configuration](#configuration), either as
+   environment variables in the host's secret store, or by mounting the secrets file at
+   `/app/config/config.yaml`. The image contains neither `.env` nor `config/config.yaml`.
+3. **Proxy headers.** Set `FORWARDED_ALLOW_IPS`; see [Reverse proxy](#reverse-proxy).
+4. **Deploy and check.** Open `/healthz`, `/`, `/privacy` and `/terms`. The first start runs all migrations.
+5. **External services.** Point everything at the new URL:
+   - the Google OAuth redirect URI (`$PUBLIC_BASE_URL/auth/google/callback`);
+   - the Picker API key's allowed address (`$PUBLIC_BASE_URL/*`);
+   - the Telegram webhook (run `setWebhook` again);
+   - the Postmark inbound webhook and the Meta webhook, if you use them.
+6. **Daily job.** Schedule this once a day, for example at 03:00, with cron, GitHub Actions or cron-job.org.
+   It sends reminders and clears out expired sign-in links, drafts and rate-limit rows.
+
+   ```bash
+   curl -X POST "$PUBLIC_BASE_URL/cron/daily" -H "X-Cron-Secret: $CRON_SECRET"
+   ```
+
+7. **LLM.** Before real users arrive, switch to a paid endpoint, since NVIDIA's free catalog is for evaluation
+   only. Any OpenAI-compatible provider works, and only the settings change. Choose one whose terms say API
+   data isn't used for training, because the privacy page promises that.
+
+### Reverse proxy
+
+The app adds security headers to every response, including HSTS on HTTPS requests. Uvicorn trusts
+`X-Forwarded-*` headers only from the addresses in `FORWARDED_ALLOW_IPS` (default `127.0.0.1`).
+
+- **When to use `*`:** set it to `*` only when the platform proxy overwrites these headers and is the only
+  way to reach the container. That's true on Fly, Railway and Render. Otherwise, list the proxy's addresses.
+- **If it's wrong:** the app sees `http` instead of `https` and leaves out HSTS.
+- **Upgrading an existing deploy:** add `FORWARDED_ALLOW_IPS=*`, which the image used to hard-code.
+
+The Content Security Policy limits framing, base URLs and plugins, but not scripts, so that Google Picker
+keeps working. It is not a full defence against cross-site scripting.
+
+## Operations
+
+### Health and monitoring
+
+- **Uptime:** `GET /healthz` returns `{"ok": true}`. Point your uptime monitor at it.
+- **Error alerts:** set `ADMIN_TELEGRAM_CHAT_ID` to receive server errors in Telegram, at most one a minute.
+
+### Logging
+
+Logs are JSON lines on stdout. They are built to keep user data out:
+
+- **Fields:** every line starts with `level` and a UTC `timestamp`.
+- **Tracing:** each HTTP request gets an `X-Request-ID`, which also tags the background work it starts.
+- **Left out:** request bodies, query strings, document contents, file names, recipients and exception
+  messages. Stack traces contain only function names and line numbers.
+- **Third-party messages:** these are replaced with a generic event so provider data doesn't leak.
+- **Access logs:** Uvicorn's are turned off in favour of these request logs.
+
+Set the log retention period on your hosting platform.
+
+### Background jobs and rate limits
+
+- **Jobs:** chat messages, inbound emails and Drive imports are stored as jobs in Postgres before they run.
+  - A running job renews its claim every minute, and the row is deleted when the job finishes.
+  - If the server dies mid-job, the job is retried about 10 minutes later, up to 3 attempts. A retried
+    message can occasionally get a late or repeated reply.
+- **Rate limits:** each connected user can send 30 messages a minute. A chat that hasn't connected gets at
+  most 5 replies a minute. Both limits are kept in Postgres, so they hold across several instances.
+
+### Database migrations
+
+- **When they run:** every time the server starts, it applies any SQL files in `app/database/migrations/`
+  that haven't run on that database yet. They run in order, once each, under an advisory lock, so several
+  instances can start at the same time safely.
+- **Changing the schema:** add a new file named `NNN_description.sql`. Never edit a file that has already run.
+
+### Backups
+
+Turn on point-in-time restore (Neon) or regular `pg_dump` backups. Documents themselves live in users' Drives.
+
+### Measuring success
+
+`scripts/check_success.py` checks the targets from the design spec:
+
+```bash
+uv run python scripts/check_success.py search cases.json    # right document first for ≥ 80% of real queries
+uv run python scripts/check_success.py latency logs.jsonl   # text replies p50 < 5 s, p95 < 10 s
+```
+
+The script's docstring shows the `cases.json` format. The latency check reads the exported app logs.
+
+## Security and privacy
+
+- **Webhooks:** each request is verified with a secret header (Telegram), an HMAC signature (WhatsApp) or
+  basic auth (Postmark). Duplicate deliveries are ignored.
+- **Linking:** a chat is linked only when it sends the one-time code itself, so a forwarded sign-in link
+  can't hand over someone's vault.
+- **Isolation:** every query and tool call is scoped server-side to the user linked to that chat. The model
+  never supplies a user ID.
+- **Tokens:** Google refresh tokens are encrypted with `FERNET_KEY`. Secrets live only in
+  `config/config.yaml` or environment variables.
+- **Masking:** Aadhaar, PAN, Indian passport and 16-digit card numbers are masked to their last 4 digits
+  before anything is stored. The AI model reads the original document, but only the masked copy is saved.
+- **Approval:** nothing is shared or emailed until the user approves the exact draft in the same chat.
+- **Deletion:** `/deleteaccount` deletes everything DocVault stored and revokes its Google access. The user's
+  Drive files are not touched.
+- **Public pages:** `/privacy` and `/terms` describe the stored data and the providers involved, and list only
+  the ones you've configured.
+
+## Launch checklist
+
+1. **Domain:** point a domain you own at the service and set `PUBLIC_BASE_URL` to it.
+2. **Public pages:** set `OPERATOR_NAME` and `CONTACT_EMAIL`. Have someone qualified review `/privacy` and
+   `/terms` for your situation.
+3. **Google:**
+   - While the consent screen is in *Testing*, at most 100 listed test users can sign in, and their Drive
+     access expires after 7 days.
+   - Add the home page, privacy and terms URLs, a logo, and the domain (verified in Search Console).
+   - Then **Publish app** and submit it for brand verification. `drive.file` doesn't need a security
+     assessment.
+4. **Telegram:** set the description, about text, profile photo and commands in BotFather. Share
+   `https://t.me/<bot username>` or the button on your home page.
+5. **WhatsApp:**
+   - Complete Meta business verification.
+   - Use a production number with an approved display name, and a permanent System User token.
+   - Get the reminder template approved.
+   - The home page shows a WhatsApp button once `whatsapp.token` and `WHATSAPP_DISPLAY_NUMBER` are set.
+6. **Email:** if you use outbound email, ask Postmark to approve your account for sending to any address.
+7. **Operations:** set up uptime monitoring, backups, log retention and the daily job.
+8. **Quality:** run `scripts/check_success.py` with real queries and logs from your test users.
+
+## Troubleshooting
+
+| Symptom | Likely cause and fix |
+|---|---|
+| Startup logs `setting_missing` with `reason` naming a setting | That setting is empty. A `"<...>"` placeholder in `config/config.yaml` counts as empty: remove the angle brackets and put in the real value. A missing `database_url` stops the server |
+| Startup logs `database_startup_failed` with `InvalidPasswordError` | Wrong user or password in `database.url`, or the URL is empty, so the server tried `localhost` with your login name |
+| Server stops at startup with `unknown section` or `unknown key` | A typo, or a non-secret setting, in `config/config.yaml`. See [Configuration](#configuration) |
+| `permission denied to create extension "pg_trgm"` | Run `create extension pg_trgm` once as a database superuser, then restart |
+| Telegram messages get no reply | Re-run `setWebhook` with the current `PUBLIC_BASE_URL`. A `403` in the logs means `TELEGRAM_WEBHOOK_SECRET` doesn't match the webhook |
+| Google shows `redirect_uri_mismatch` | Add `$PUBLIC_BASE_URL/auth/google/callback` to the OAuth client exactly, with no trailing slash |
+| Users are asked to reconnect after a week | The consent screen is still in Testing. Publish it (see the [Launch checklist](#launch-checklist)) |
+| Every user must reconnect after a deploy | `FERNET_KEY` changed. Restore the original key |
+| No `Strict-Transport-Security` header in production | `FORWARDED_ALLOW_IPS` doesn't include your proxy (see [Reverse proxy](#reverse-proxy)) |
+| `/import` or `/email` says "isn't set up on this server" | Set `GOOGLE_APP_ID` and `google.api_key`, or `POSTMARK_INBOUND_ADDRESS` |
+
+## Further reading
+
+- [Design specification](docs/superpowers/specs/2026-12-08-docvault-design.md): goals, data model and decisions
+- [Implementation plan](docs/superpowers/plans/2026-12-08-docvault.md)
