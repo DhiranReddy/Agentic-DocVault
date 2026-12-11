@@ -1,0 +1,26 @@
+# Web framework
+fastapi==0.167.0
+uvicorn==0.56.0
+
+# Database
+asyncpg==0.32.0
+
+# AI and MCP
+mcp==2.3.0
+openai==3.66.0
+jsonschema==4.26.0
+pydantic==2.14.4
+
+# HTTP and security
+httpx==0.29.0
+cryptography==51.0.1
+
+# Document and image handling
+pillow==13.0.0
+pypdf==7.3.1
+pypdfium2==5.15.2
+
+# Testing
+pytest==9.2.0
+pytest-asyncio==1.5.0
+respx==0.23.1

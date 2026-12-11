@@ -20,6 +20,11 @@ The repository is currently backend-only; there is no separate frontend applicat
 
 - Telegram works now. WhatsApp is phase 2.
 - Python + FastAPI + Neon Postgres. The AI model can be any OpenAI-compatible endpoint (NVIDIA's free API during development).
+- Chat tools are discovered and invoked over a private in-process MCP session using the
+  official SDK's `MCPServer` (formerly FastMCP). Each conversation binds its own trusted
+  user and chat context; no public MCP endpoint is exposed. Tool schemas are validated
+  before calls, but the model's choice of tool is not guaranteed to be semantically correct.
+  Sharing and email still require explicit approval in the originating chat.
 - Design: [docs/superpowers/specs/2026-12-08-docvault-design.md](docs/superpowers/specs/2026-12-08-docvault-design.md)
 
 ## 1. Environment variables
@@ -74,6 +79,9 @@ uv run uvicorn app.main:app --reload --port 8000
 ```
 
 The database tables are created automatically on startup.
+Alternatively, `pip install -r requirements.txt` installs the pinned direct runtime and test
+dependencies. After dependency changes, run `uv lock --upgrade` and update the direct pins in
+`requirements.txt` to match `uv.lock`.
 
 Telegram needs a public https URL. In another terminal:
 
