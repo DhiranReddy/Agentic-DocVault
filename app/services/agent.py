@@ -4,7 +4,10 @@ import mimetypes
 import time
 from datetime import date
 
-from app.services import delivery, docs, extract
+from jsonschema import Draft202012Validator
+from mcp import Client
+
+from app.services import delivery, docs, extract, mcp_tools
 from app.integrations import drive, llm
 from app.channels import Chat
 from app.core.config import settings
@@ -43,43 +46,6 @@ Rules:
   for email, a subject. It only previews the draft; the user must approve it in the same chat.
 - Never claim a document was emailed or shared when only a draft was prepared.
 - Keep replies short; this is a chat app. Today's date is {today}."""
-
-
-def _fn(name: str, desc: str, props: dict, required: list[str]) -> dict:
-    return {"type": "function", "function": {"name": name, "description": desc, "parameters": {
-        "type": "object", "properties": props, "required": required, "additionalProperties": False}}}
-
-
-_ID = {"doc_id": {"type": "integer"}}
-TOOLS = [
-    _fn("search_docs", "Search the user's saved documents.", {
-        "query": {"type": "string", "description": "words to search for"},
-        "doc_type": {"type": "string", "enum": sorted(extract.DOC_TYPES)},
-        "date_from": {"type": "string", "description": "YYYY-MM-DD"},
-        "date_to": {"type": "string", "description": "YYYY-MM-DD"},
-        "location": {"type": "string", "description": "Drive folder path, such as Taxes/2026"}}, ["query"]),
-    _fn("send_doc", "Send a document file to the user in this chat.", _ID, ["doc_id"]),
-    _fn("read_doc", "Read a document's text to answer a question about what it says.", _ID, ["doc_id"]),
-    _fn("list_recent", "List the most recently saved documents.",
-        {"limit": {"type": "integer", "minimum": 1, "maximum": 10}}, []),
-    _fn("save_bundle", "Save (or replace) a named set of documents.", {
-        "name": {"type": "string"}, "doc_ids": {"type": "array", "items": {"type": "integer"}}}, ["name", "doc_ids"]),
-    _fn("send_bundle", "Send every document in a saved bundle.", {"name": {"type": "string"}}, ["name"]),
-    _fn("list_bundles", "List the user's saved bundles.", {}, []),
-    _fn("rename_doc", "Rename a document.", {**_ID, "new_title": {"type": "string"}}, ["doc_id", "new_title"]),
-    _fn("delete_doc", "Start deleting a document; the user must confirm with yes.", _ID, ["doc_id"]),
-    _fn("move_doc", "Move a document to a named folder in Google Drive.", {
-        **_ID, "location": {"type": "string", "description": "Destination folder path, such as Taxes/2026"}},
-        ["doc_id", "location"]),
-    _fn("prepare_delivery", "Preview a draft to email attachments or share documents via Google Drive; never sends.",
-        {"method": {"type": "string", "enum": ["email", "drive"]},
-         "recipient": {"type": "string", "description": "One recipient's email address"},
-         "doc_ids": {"type": "array", "items": {"type": "integer"}, "minItems": 1, "maxItems": 10},
-         "subject": {"type": "string", "description": "Email subject; leave empty for Drive"},
-         "message": {"type": "string", "description": "Draft message to show and send"},
-         "role": {"type": "string", "enum": ["reader", "commenter"]}},
-        ["method", "recipient", "doc_ids", "subject", "message", "role"]),
-]
 
 
 def _date(v) -> date | None:
@@ -220,8 +186,31 @@ async def _converse(user_id: int, text: str, chat: Chat, channel: str | None, ex
 
 async def _loop(user_id: int, chat: Chat, messages: list, touched: dict[str, set],
                 channel: str | None, external_id: str | None) -> str:
+    async def run(name: str, args: dict) -> dict:
+        return await _run_tool(user_id, chat, name, json.dumps(args), touched, channel, external_id)
+
+    error = None
+    reply = None
+    async with Client(mcp_tools.create_server(run), cache=None) as client:
+        try:
+            discovered = (await client.list_tools()).tools
+            schemas = {tool.name: {**tool.input_schema, "additionalProperties": False} for tool in discovered}
+            tools = [{"type": "function", "function": {
+                "name": tool.name, "description": tool.description, "parameters": schemas[tool.name]}}
+                for tool in discovered]
+            reply = await _tool_loop(client, schemas, tools, messages)
+        except Exception as exc:
+            # Re-raise after the SDK's task groups close, without wrapping the error in an ExceptionGroup.
+            error = exc
+    if error is not None:
+        raise error
+    assert reply is not None
+    return reply
+
+
+async def _tool_loop(client: Client, schemas: dict, tools: list, messages: list) -> str:
     for _ in range(MAX_ROUNDS):
-        resp = await llm.client().chat.completions.create(model=settings.llm_model, messages=messages, tools=TOOLS)
+        resp = await llm.client().chat.completions.create(model=settings.llm_model, messages=messages, tools=tools)
         m = resp.choices[0].message
         if not m.tool_calls:
             return (m.content or "").strip() or "Sorry, I didn't get that. Could you rephrase?"
@@ -229,8 +218,7 @@ async def _loop(user_id: int, chat: Chat, messages: list, touched: dict[str, set
             {"id": tc.id, "type": "function", "function": {"name": tc.function.name, "arguments": tc.function.arguments}}
             for tc in m.tool_calls]})
         for tc in m.tool_calls:
-            result = await _run_tool(user_id, chat, tc.function.name, tc.function.arguments, touched,
-                                     channel, external_id)
+            result = await _call_mcp(client, schemas, tc.function.name, tc.function.arguments)
             messages.append({"role": "tool", "tool_call_id": tc.id, "content": json.dumps(result)})
             if result.get("status") == "confirmation_required":
                 return f"Delete {result['title']}? (yes/no)"
@@ -239,6 +227,26 @@ async def _loop(user_id: int, chat: Chat, messages: list, touched: dict[str, set
             if tc.function.name == "prepare_delivery" and "error" in result:
                 return f"Could not prepare the draft: {result['error']}"
     return CAP_REPLY
+
+
+async def _call_mcp(client: Client, schemas: dict, name: str, raw_args: str) -> dict:
+    if name not in schemas:
+        return {"error": f"unknown tool {name}"}
+    try:
+        args = json.loads(raw_args or "{}")
+    except json.JSONDecodeError:
+        return {"error": "arguments were not valid JSON"}
+    if not isinstance(args, dict):
+        return {"error": "arguments must be a JSON object"}
+    if not Draft202012Validator(schemas[name]).is_valid(args):
+        return {"error": "arguments do not match the tool schema"}
+    response = await client.call_tool(name, args)
+    if response.is_error:
+        log.error("MCP tool %s failed", name)
+        raise RuntimeError(f"MCP tool {name} failed")
+    if not isinstance(response.structured_content, dict):
+        raise RuntimeError(f"MCP tool {name} returned an invalid result")
+    return response.structured_content
 
 
 async def run_agent(user_id: int, text: str, chat: Chat, *,

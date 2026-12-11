@@ -102,6 +102,41 @@ async def test_cannot_touch_other_users_doc(users, fake_drive, monkeypatch):
     assert fake_drive["renamed"] == [] and a not in agent._pending_delete
 
 
+async def test_concurrent_agent_sessions_keep_users_and_chats_separate(users, fake_drive, monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    a, b = users
+    first = await _doc(a, "Passport", "p")
+    second = await _doc(b, "Resume", "r")
+
+    class ConcurrentLLM:
+        def __init__(self):
+            self.chat = self.completions = self
+
+        async def create(self, **kwargs):
+            await asyncio.sleep(0)
+            messages = kwargs["messages"]
+            if messages[-1]["role"] == "user":
+                doc_id = first.id if messages[-1]["content"] == "passport" else second.id
+                call = SimpleNamespace(id="call", function=SimpleNamespace(
+                    name="read_doc", arguments=json.dumps({"doc_id": doc_id})))
+                message = SimpleNamespace(content=None, tool_calls=[call])
+            else:
+                message = SimpleNamespace(content="Done", tool_calls=None)
+            return SimpleNamespace(choices=[SimpleNamespace(message=message)])
+
+    fake = ConcurrentLLM()
+    monkeypatch.setattr(llm, "client", lambda: fake)
+    first_chat, second_chat = FakeChat(), FakeChat()
+    await asyncio.gather(
+        agent.run_agent(a, "passport", first_chat, channel="telegram", external_id="1"),
+        agent.run_agent(b, "resume", second_chat, channel="whatsapp", external_id="2"),
+    )
+    assert first_chat.sent_files == [("Passport.pdf", b"bytes-of-drv-p", "application/pdf")]
+    assert second_chat.sent_files == [("Resume.pdf", b"bytes-of-drv-r", "application/pdf")]
+
+
 async def test_delete_requires_yes(users, fake_drive, monkeypatch):
     a, _ = users
     d = await _doc(a, "Electricity Bill", "x")
@@ -388,7 +423,7 @@ async def test_failed_preview_cannot_be_approved(users, fake_drive, monkeypatch)
             raise RuntimeError("chat unavailable")
 
     scope = {"channel": "telegram", "external_id": "42"}
-    with pytest.raises(RuntimeError, match="chat unavailable"):
+    with pytest.raises(RuntimeError, match="MCP tool prepare_delivery failed"):
         await agent.run_agent(a, "share passport", BrokenChat(), **scope)
     assert "no pending" in (await agent.run_agent(a, "yes", FakeChat(), **scope)).lower()
     assert not fake_drive["shared"]
