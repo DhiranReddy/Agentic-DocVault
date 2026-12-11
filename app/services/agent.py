@@ -11,6 +11,7 @@ from app.services import delivery, docs, extract, mcp_tools
 from app.integrations import drive, llm
 from app.channels import Chat
 from app.core.config import settings
+from app.core.logging import event
 from app.services.extract import DocMeta
 
 log = logging.getLogger(__name__)
@@ -231,18 +232,23 @@ async def _tool_loop(client: Client, schemas: dict, tools: list, messages: list)
 
 async def _call_mcp(client: Client, schemas: dict, name: str, raw_args: str) -> dict:
     if name not in schemas:
+        event(log, logging.WARNING, "mcp_tool_rejected", reason="unknown_tool")
         return {"error": f"unknown tool {name}"}
     try:
         args = json.loads(raw_args or "{}")
     except json.JSONDecodeError:
+        event(log, logging.WARNING, "mcp_tool_rejected", tool=name, reason="invalid_json")
         return {"error": "arguments were not valid JSON"}
     if not isinstance(args, dict):
+        event(log, logging.WARNING, "mcp_tool_rejected", tool=name, reason="invalid_arguments")
         return {"error": "arguments must be a JSON object"}
     if not Draft202012Validator(schemas[name]).is_valid(args):
+        event(log, logging.WARNING, "mcp_tool_rejected", tool=name, reason="schema_mismatch")
         return {"error": "arguments do not match the tool schema"}
+    event(log, logging.INFO, "mcp_tool_called", tool=name)
     response = await client.call_tool(name, args)
     if response.is_error:
-        log.error("MCP tool %s failed", name)
+        event(log, logging.ERROR, "mcp_tool_failed", tool=name)
         raise RuntimeError(f"MCP tool {name} failed")
     if not isinstance(response.structured_content, dict):
         raise RuntimeError(f"MCP tool {name} returned an invalid result")

@@ -11,6 +11,7 @@ from fastapi import APIRouter
 from fastapi.responses import HTMLResponse, RedirectResponse
 
 from app.core.config import settings
+from app.core.logging import event
 from app.database import pool
 
 log = logging.getLogger(__name__)
@@ -127,7 +128,7 @@ async def delete_account(user_id: int) -> None:
             async with httpx.AsyncClient(timeout=10) as c:
                 await c.post(REVOKE_URL, data={"token": decrypt(enc)})
         except Exception:
-            log.warning("google token revoke failed for user %s", user_id, exc_info=True)
+            event(log, logging.WARNING, "google_token_revoke_failed", exc_info=True)
     await pool().execute("delete from users where id=$1", user_id)
 
 
@@ -166,7 +167,7 @@ async def _exchange_code(code: str) -> dict | None:
             "grant_type": "authorization_code",
         })
     if r.status_code != 200:
-        log.warning("google token exchange failed: %s", r.text)
+        event(log, logging.WARNING, "google_token_exchange_failed", status_code=r.status_code)
         return None
     return r.json()
 
@@ -198,6 +199,7 @@ async def google_callback(state: str, code: str | None = None, error: str | None
         return HTMLResponse(NO_DRIVE_PAGE, status_code=400)
     claims = _jwt_payload(tok["id_token"])
     channel, external_id, purpose = ident
+    event(log, logging.INFO, "google_sign_in_completed", channel=channel)
     if purpose == "import":
         return await _import_page(channel, external_id, claims["sub"], tok["access_token"])
     refresh = tok.get("refresh_token")

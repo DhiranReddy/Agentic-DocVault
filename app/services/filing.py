@@ -6,6 +6,7 @@ from dataclasses import asdict
 
 from app.channels import Chat, Incoming
 from app.channels.email import EmailChat
+from app.core.logging import event
 from app.database import pool
 from app.integrations import drive, llm
 from app.services import docs, extract
@@ -66,14 +67,17 @@ async def choose_location(user_id: int, msg: Incoming, meta: extract.DocMeta, co
             raise FolderSelectionError("The AI did not select a folder.")
         if extract.mask_ids(value) != value:
             raise FolderSelectionError("The proposed folder contains a sensitive identifier.")
-        return validate_location(value)
+        location = validate_location(value)
+        event(log, logging.INFO, "filing_location_selected", channel=msg.channel)
+        return location
     except Exception as exc:
-        log.warning("AI folder selection failed for user %s (%s)", user_id, type(exc).__name__)
+        event(log, logging.WARNING, "filing_location_unavailable", channel=msg.channel, exc_info=True)
         raise FolderSelectionError("The AI could not choose a folder.") from exc
 
 
 async def request_folder(user_id: int, msg: Incoming, chat: Chat) -> None:
     if isinstance(chat, EmailChat):
+        event(log, logging.INFO, "filing_requires_chat", channel="email")
         await chat.send_text("I couldn't choose a folder for that email attachment. "
                              "Please send the file in this chat so I can ask where to save it.")
         return
@@ -90,6 +94,7 @@ async def request_folder(user_id: int, msg: Incoming, chat: Chat) -> None:
            values($1,$2,$3,$4::jsonb,'preparing') on conflict do nothing returning id""",
         user_id, msg.channel, msg.external_id, json.dumps(payload))
     if inserted is None:
+        event(log, logging.WARNING, "filing_already_pending", channel=msg.channel)
         await chat.send_text("A file is already waiting for a folder. Reply with its folder or /cancel first.")
         return
     try:
@@ -101,6 +106,7 @@ async def request_folder(user_id: int, msg: Incoming, chat: Chat) -> None:
             "and expires_at > now() returning id", inserted)
         if ready is None:
             raise RuntimeError("The folder request expired before it could be activated")
+        event(log, logging.INFO, "filing_folder_requested", channel=msg.channel)
     except Exception:
         await pool().execute("delete from pending_filings where id=$1 and state='preparing'", inserted)
         raise
@@ -113,6 +119,7 @@ async def pending_reply(user_id: int, msg: Incoming, chat: Chat) -> bool:
     if not row:
         return False
     if not row["valid"]:
+        event(log, logging.WARNING, "filing_request_expired", channel=msg.channel)
         await pool().execute("delete from pending_filings where id=$1 and expires_at <= now()", row["id"])
         await chat.send_text("That folder request expired. Please send the file again.")
         return True
@@ -123,6 +130,8 @@ async def pending_reply(user_id: int, msg: Incoming, chat: Chat) -> bool:
     if text.lower() == "/cancel":
         deleted = await pool().fetchval(
             "delete from pending_filings where id=$1 and state='ready' returning id", row["id"])
+        if deleted:
+            event(log, logging.INFO, "filing_request_cancelled", channel=msg.channel)
         await chat.send_text("Cancelled. The file was not saved." if deleted else
                              "That folder request is no longer available.")
         return True

@@ -5,6 +5,7 @@ import mimetypes
 import re
 
 from app.channels import Chat
+from app.core.logging import event
 from app.database import pool
 from app.integrations import drive, outbound_email
 from app.services import docs
@@ -89,6 +90,8 @@ async def prepare(
             "and expires_at > now() returning id", draft_id)
         if activated is None:
             raise RuntimeError("The delivery draft expired before it could be activated")
+        event(log, logging.INFO, "delivery_draft_previewed", method=method, channel=channel,
+              document_count=len(documents))
     except Exception:
         await pool().execute("delete from delivery_drafts where id=$1 and state='preparing'", draft_id)
         raise
@@ -102,6 +105,7 @@ async def reply(user_id: int, channel: str, external_id: str, text: str) -> str 
     if not row:
         return None
     if not row["valid"]:
+        event(log, logging.WARNING, "delivery_draft_expired", channel=channel)
         await pool().execute("delete from delivery_drafts where id=$1 and expires_at <= now()", row["id"])
         return "That draft expired. Please request a new one."
     if row["state"] != "ready":
@@ -115,7 +119,9 @@ async def reply(user_id: int, channel: str, external_id: str, text: str) -> str 
     if not record:
         return "This draft is no longer available. Please request a new one."
     if answer in NO:
+        event(log, logging.INFO, "delivery_draft_cancelled", channel=channel)
         return "Draft cancelled. Nothing was sent; you can request a new draft."
+    event(log, logging.INFO, "delivery_draft_approved", channel=channel)
     return await _deliver(user_id, json.loads(record["payload"]))
 
 
@@ -126,6 +132,7 @@ async def _deliver(user_id: int, draft: dict) -> str:
         if (not doc or doc.drive_file_id != snapshot["file_id"]
                 or doc.title != snapshot["title"] or doc.mime != snapshot["mime"]
                 or doc.location != snapshot["location"]):
+            event(log, logging.WARNING, "delivery_document_changed")
             return "A document changed or is no longer available. Nothing was sent; please create a new draft."
         current.append(doc)
     if draft["method"] == "email":
@@ -136,27 +143,30 @@ async def _deliver(user_id: int, draft: dict) -> str:
                 data = await drive.download(user_id, doc.drive_file_id)
                 total += len(data)
                 if total > MAX_ATTACHMENT_BYTES:
+                    event(log, logging.WARNING, "email_attachments_too_large")
                     return "Attachments exceed the 7 MiB email limit. Nothing was sent; choose smaller files."
                 name = doc.title + (mimetypes.guess_extension(doc.mime or "") or "")
                 attachments.append((name, data, doc.mime or "application/octet-stream"))
             await outbound_email.send_attachments(
                 draft["recipient"], draft["subject"], draft["message"], attachments)
         except Exception:
-            log.exception("approved email delivery failed for user %s", user_id)
+            event(log, logging.ERROR, "email_delivery_unconfirmed", exc_info=True, method="email")
             return ("Email delivery failed or could not be confirmed. Check with the recipient before "
                     "creating another draft to avoid duplicates.")
+        event(log, logging.INFO, "email_provider_accepted", method="email", document_count=len(current))
         return f"Email sent to {draft['recipient']} with {len(current)} document(s)."
 
     completed = []
     for doc in current:
         try:
             await drive.share_file(user_id, doc.drive_file_id, draft["recipient"], draft["role"], draft["message"])
-        except Exception as exc:
-            log.error("approved Drive sharing failed for user %s, document %s (%s)",
-                      user_id, doc.id, type(exc).__name__)
+        except Exception:
+            event(log, logging.ERROR, "drive_sharing_unconfirmed", method="drive",
+                  document_count=len(completed), exc_info=True)
             names = ", ".join(completed) if completed else "none"
             return (f"Drive sharing stopped. Confirmed shared: {names}. "
                     f"Sharing of {doc.title} could not be confirmed; remaining documents were not attempted. "
                     "Check Drive permissions before trying again.")
         completed.append(doc.title)
+    event(log, logging.INFO, "drive_sharing_completed", method="drive", document_count=len(completed))
     return f"Shared {len(completed)} document(s) with {draft['recipient']} via Google Drive."
