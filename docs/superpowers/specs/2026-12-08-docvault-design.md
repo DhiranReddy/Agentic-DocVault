@@ -163,3 +163,13 @@ Built after v1, at the user's request. Two of these were v1 non-goals: answering
 - **Public pages.** `/`, `/privacy` and `/terms` (needed for Google brand verification). The privacy page lists only the providers that are configured and names the LLM host.
 - **Packaging.** GitHub Actions CI, and the image trusts forwarded headers only from `FORWARDED_ALLOW_IPS`.
 - **Measuring success.** Every handled message logs `chat_message_handled` with `duration_ms`; `scripts/check_success.py` reports p50/p95 reply time from logs and first-result search accuracy from labelled queries.
+
+## Filing, sharing and tools (2026-12-11)
+
+Built on 2026-12-11 and written down here afterwards.
+
+- **Folders.** After extraction, a second LLM call picks a folder under `DocVault/` (at most four levels; a folder the user names in the caption wins; existing folders preferred). Paths are validated, and a path containing an ID number is refused. **If no folder can be chosen, the file is saved in the `DocVault` root** and the reply says how to move it ("move <title> to Taxes/2026"). A save is never held back over a folder name; that would break "forward it once". `move_doc` moves a document later.
+- **Sending to other people.** `prepare_delivery` drafts an email (Postmark, attachments up to 7 MiB in total) or a Drive share (reader or commenter, one recipient). Code shows the exact draft; only a "yes" in the same chat within 15 minutes sends it. Before sending, each document is checked again to make sure it hasn't changed. This is the one path where a document leaves its owner, so the model can only draft; it can't send. This protects against the anti-goal of a doc reaching the wrong person.
+- **Pending confirmations live in Postgres** (`delivery_drafts`, `pending_deletes`), so a "yes" works whichever app instance receives it.
+- **Tools.** The agent's tools are declared once as an in-process MCP server (`app/services/mcp_tools.py`), which gives JSON schemas the model's arguments are validated against. It costs about 5 ms per message.
+- **Models (NVIDIA, as of 2026-12-11).** `LLM_MODEL=nvidia/nemotron-3.5-lightning-30b-a3b` (tool call in about 1 s). `LLM_VISION_MODEL=nvidia/nemotron-3.5-super-vl-120b-a12b`. `LLM_EXTRA_BODY={"chat_template_kwargs": {"enable_thinking": false}}` turns off thinking, which otherwise adds about 8 s to every call. `llama-3.3-70b` has been retired (HTTP 410).
