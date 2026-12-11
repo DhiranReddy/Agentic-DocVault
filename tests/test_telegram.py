@@ -113,7 +113,7 @@ async def test_unlinked_user_gets_sign_in_link(db):
 
 
 async def test_text_goes_to_agent_and_reply_sent(linked_user, monkeypatch):
-    async def fake_agent(user_id, text, chat):
+    async def fake_agent(user_id, text, chat, **kwargs):
         return f"agent:{user_id}:{text}"
     monkeypatch.setattr(agent, "run_agent", fake_agent)
     chat = FakeChat()
@@ -124,7 +124,7 @@ async def test_text_goes_to_agent_and_reply_sent(linked_user, monkeypatch):
 async def test_file_saved_with_ack_first(linked_user, monkeypatch):
     saved = []
 
-    async def fake_save(user_id, msg, chat):
+    async def fake_save(user_id, msg, chat, location=""):
         saved.append(msg.file_ref)
         await chat.send_text("Saved: X")
     monkeypatch.setattr(saving, "save_incoming_file", fake_save)
@@ -144,7 +144,7 @@ async def test_oversized_file_refused(linked_user, monkeypatch):
 
 
 async def test_rate_limit_31st_message(linked_user, monkeypatch):
-    async def fake_agent(user_id, text, chat):
+    async def fake_agent(user_id, text, chat, **kwargs):
         return "ok"
     monkeypatch.setattr(agent, "run_agent", fake_agent)
     chat = FakeChat()
@@ -155,7 +155,7 @@ async def test_rate_limit_31st_message(linked_user, monkeypatch):
 
 
 async def test_drive_disconnected_during_fetch_sends_reconnect(linked_user, monkeypatch):
-    async def fake_agent(user_id, text, chat):
+    async def fake_agent(user_id, text, chat, **kwargs):
         raise drive.DriveAuthError("invalid_grant")
     monkeypatch.setattr(agent, "run_agent", fake_agent)
     chat = FakeChat()
@@ -164,7 +164,7 @@ async def test_drive_disconnected_during_fetch_sends_reconnect(linked_user, monk
 
 
 async def test_unexpected_error_gets_generic_reply(linked_user, monkeypatch):
-    async def fake_agent(user_id, text, chat):
+    async def fake_agent(user_id, text, chat, **kwargs):
         raise RuntimeError("llm down")
     monkeypatch.setattr(agent, "run_agent", fake_agent)
     chat = FakeChat()

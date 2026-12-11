@@ -45,8 +45,8 @@ def fake_drive(monkeypatch):
     async def move_file(u, file_id, location):
         state["moved"].append((file_id, location))
 
-    async def share_file(u, file_id, email, role):
-        state["shared"].append((file_id, email, role))
+    async def share_file(u, file_id, email, role, message):
+        state["shared"].append((file_id, email, role, message))
         return "https://drive.google.com/file/d/test/view"
 
     monkeypatch.setattr(drive, "download", download)
@@ -154,7 +154,7 @@ async def test_history_limited_to_10_turns(users, fake_drive, monkeypatch):
     assert [m["content"] for m in msgs[1:]] == [f"m{i}" for i in range(2, 12)] + ["new"]
     assert {t["function"]["name"] for t in fake.sent[0]["tools"]} == {
         "search_docs", "send_doc", "read_doc", "list_recent", "rename_doc", "delete_doc",
-        "save_bundle", "send_bundle", "list_bundles", "move_doc", "share_doc", "email_doc"}
+        "save_bundle", "send_bundle", "list_bundles", "move_doc", "prepare_delivery"}
 
 
 async def test_delete_confirmation_text_comes_from_code(users, fake_drive, monkeypatch):
@@ -262,29 +262,207 @@ async def test_move_doc_updates_drive_and_database(users, fake_drive, monkeypatc
     assert fake_drive["moved"] == [("drv-p", "Identity/2026")]
 
 
-async def test_share_doc_creates_google_permission(users, fake_drive, monkeypatch):
+async def test_share_doc_requires_approval(users, fake_drive, monkeypatch):
     a, _ = users
     d = await _doc(a, "Passport", "p")
-    _llm(monkeypatch, [[("share_doc", {"doc_id": d.id, "email": "friend@example.com", "role": "reader"})],
-                       "Shared."])
-    assert await agent.run_agent(a, "share passport with friend@example.com", FakeChat()) == "Shared."
-    assert fake_drive["shared"] == [("drv-p", "friend@example.com", "reader")]
+    _llm(monkeypatch, [[("prepare_delivery", {
+        "doc_ids": [d.id], "method": "drive", "recipient": "friend@example.com",
+        "role": "reader", "subject": "", "message": "Here is my passport."})]])
+    chat = FakeChat()
+    scope = {"channel": "telegram", "external_id": "42"}
+    assert await agent.run_agent(a, "share passport with friend@example.com", chat, **scope) == \
+        "Please review the draft above."
+    assert "friend@example.com" in chat.texts[0] and "Passport.pdf" in chat.texts[0]
+    assert fake_drive["shared"] == []
+    assert await agent.run_agent(a, "yes", chat, **scope) == \
+        "Shared 1 document(s) with friend@example.com via Google Drive."
+    assert fake_drive["shared"] == [("drv-p", "friend@example.com", "reader", "Here is my passport.")]
+    await agent.run_agent(a, "yes", chat, **scope)
+    assert len(fake_drive["shared"]) == 1
 
 
-async def test_email_doc_downloads_and_sends_attachment(users, fake_drive, monkeypatch):
+async def test_email_docs_require_approval(users, fake_drive, monkeypatch):
     a, _ = users
     d = await _doc(a, "Passport", "p")
+    second = await _doc(a, "Resume", "r")
     sent = []
 
-    async def send_attachment(to_email, subject, name, data, mime):
-        sent.append((to_email, subject, name, data, mime))
+    async def send_attachments(to_email, subject, body, attachments):
+        sent.append((to_email, subject, body, attachments))
 
-    monkeypatch.setattr(agent.outbound_email, "send_attachment", send_attachment)
-    _llm(monkeypatch, [[("email_doc", {
-        "doc_id": d.id,
-        "to_email": "friend@example.com",
+    from app.services import delivery
+    monkeypatch.setattr(delivery.outbound_email, "send_attachments", send_attachments)
+    _llm(monkeypatch, [[("prepare_delivery", {
+        "doc_ids": [d.id, second.id], "method": "email",
+        "recipient": "friend@example.com", "role": "reader",
         "subject": "Your passport copy",
-    })], "Emailed."])
-    assert await agent.run_agent(a, "email passport to friend@example.com", FakeChat()) == "Emailed."
-    assert sent == [("friend@example.com", "Your passport copy", "Passport.pdf",
-                     b"bytes-of-drv-p", "application/pdf")]
+        "message": "Hello, please find my documents attached.",
+    })]])
+    chat = FakeChat()
+    scope = {"channel": "telegram", "external_id": "42"}
+    assert await agent.run_agent(a, "email my documents to friend@example.com", chat, **scope) == \
+        "Please review the draft above."
+    assert "Resume.pdf" in chat.texts[0] and "Hello, please find" in chat.texts[0]
+    assert not sent
+    assert await agent.run_agent(a, "yes", chat, **scope) == \
+        "Email sent to friend@example.com with 2 document(s)."
+    assert sent == [("friend@example.com", "Your passport copy", "Hello, please find my documents attached.", [
+        ("Passport.pdf", b"bytes-of-drv-p", "application/pdf"),
+        ("Resume.pdf", b"bytes-of-drv-r", "application/pdf")])]
+
+
+async def test_draft_is_chat_scoped_and_can_be_cancelled(users, fake_drive, monkeypatch):
+    a, _ = users
+    d = await _doc(a, "Passport", "p")
+    _llm(monkeypatch, [[("prepare_delivery", {
+        "doc_ids": [d.id], "method": "drive", "recipient": "friend@example.com",
+        "role": "reader", "subject": "", "message": "Here is my document."})]])
+    chat = FakeChat()
+    scope = {"channel": "telegram", "external_id": "42"}
+    await agent.run_agent(a, "share passport", chat, **scope)
+    assert await agent.run_agent(a, "yes", chat, channel="whatsapp", external_id="42") == \
+        "There is no pending delivery in this chat."
+    assert not fake_drive["shared"]
+    assert "cancelled" in await agent.run_agent(a, "no", chat, **scope)
+    assert "no pending" in (await agent.run_agent(a, "yes", chat, **scope)).lower()
+    assert not fake_drive["shared"]
+
+
+async def test_expired_or_changed_draft_never_delivers(users, fake_drive, monkeypatch, db):
+    a, _ = users
+    d = await _doc(a, "Passport", "p")
+    args = {"doc_ids": [d.id], "method": "drive", "recipient": "friend@example.com",
+            "role": "reader", "subject": "", "message": "Here is my document."}
+    _llm(monkeypatch, [[("prepare_delivery", args)], [("prepare_delivery", args)]])
+    chat = FakeChat()
+    scope = {"channel": "telegram", "external_id": "42"}
+    await agent.run_agent(a, "share passport", chat, **scope)
+    await db.execute("update delivery_drafts set expires_at=now() - interval '1 second'")
+    assert "expired" in await agent.run_agent(a, "yes", chat, **scope)
+    await agent.run_agent(a, "share passport", chat, **scope)
+    await docs.rename_doc(a, d.id, "Changed")
+    assert "Nothing was sent" in await agent.run_agent(a, "yes", chat, **scope)
+    assert not fake_drive["shared"]
+
+
+async def test_other_users_documents_and_legacy_tools_cannot_bypass_preview(users, fake_drive, monkeypatch):
+    a, b = users
+    d = await _doc(b, "Passport", "p")
+    args = {"doc_ids": [d.id], "method": "drive", "recipient": "friend@example.com",
+            "role": "reader", "subject": "", "message": "Here is my document."}
+    _llm(monkeypatch, [[("prepare_delivery", args)]])
+    chat = FakeChat()
+    reply = await agent.run_agent(a, "share passport", chat, channel="telegram", external_id="42")
+    assert "not found" in reply
+    result = await agent._run_tool(a, chat, "share_doc",
+                                   json.dumps({"doc_id": d.id, "email": "friend@example.com"}),
+                                   {"sent": set(), "read": set()}, "telegram", "42")
+    assert "unknown tool" in result["error"]
+    assert not chat.texts and not fake_drive["shared"]
+
+
+async def test_concurrent_approval_delivers_at_most_once(users, fake_drive, monkeypatch):
+    import asyncio
+
+    a, _ = users
+    d = await _doc(a, "Passport", "p")
+    _llm(monkeypatch, [[("prepare_delivery", {
+        "doc_ids": [d.id], "method": "drive", "recipient": "friend@example.com",
+        "role": "reader", "subject": "", "message": "Here is my document."})]])
+    chat = FakeChat()
+    scope = {"channel": "telegram", "external_id": "42"}
+    await agent.run_agent(a, "share passport", chat, **scope)
+    await asyncio.gather(agent.run_agent(a, "yes", chat, **scope), agent.run_agent(a, "yes", chat, **scope))
+    assert len(fake_drive["shared"]) == 1
+
+
+async def test_failed_preview_cannot_be_approved(users, fake_drive, monkeypatch):
+    a, _ = users
+    d = await _doc(a, "Passport", "p")
+    _llm(monkeypatch, [[("prepare_delivery", {
+        "doc_ids": [d.id], "method": "drive", "recipient": "friend@example.com",
+        "role": "reader", "subject": "", "message": "Here is my document."})]])
+
+    class BrokenChat(FakeChat):
+        async def send_text(self, text):
+            raise RuntimeError("chat unavailable")
+
+    scope = {"channel": "telegram", "external_id": "42"}
+    with pytest.raises(RuntimeError, match="chat unavailable"):
+        await agent.run_agent(a, "share passport", BrokenChat(), **scope)
+    assert "no pending" in (await agent.run_agent(a, "yes", FakeChat(), **scope)).lower()
+    assert not fake_drive["shared"]
+
+
+async def test_partial_drive_failure_reports_what_was_shared(users, fake_drive, monkeypatch):
+    a, _ = users
+    first = await _doc(a, "Passport", "p")
+    second = await _doc(a, "Resume", "r")
+    third = await _doc(a, "Photo", "f")
+    calls = []
+
+    async def share(user_id, file_id, recipient, role, message):
+        calls.append(file_id)
+        if file_id == "drv-r":
+            raise RuntimeError("provider unavailable")
+        return "link"
+
+    monkeypatch.setattr(drive, "share_file", share)
+    _llm(monkeypatch, [[("prepare_delivery", {
+        "doc_ids": [first.id, second.id, third.id], "method": "drive", "recipient": "hr@example.com",
+        "role": "reader", "subject": "", "message": "Onboarding documents."})]])
+    chat = FakeChat()
+    scope = {"channel": "telegram", "external_id": "42"}
+    await agent.run_agent(a, "share my onboarding documents", chat, **scope)
+    result = await agent.run_agent(a, "yes", chat, **scope)
+    assert "Confirmed shared: Passport" in result
+    assert "Resume could not be confirmed" in result
+    assert "remaining documents were not attempted" in result
+    assert calls == ["drv-p", "drv-r"]
+
+
+async def test_email_failure_is_not_reported_as_success_or_automatically_retried(users, fake_drive, monkeypatch):
+    from app.services import delivery
+
+    a, _ = users
+    doc = await _doc(a, "Passport", "p")
+    calls = []
+
+    async def fail(*args):
+        calls.append(args)
+        raise RuntimeError("provider timed out")
+
+    monkeypatch.setattr(delivery.outbound_email, "send_attachments", fail)
+    _llm(monkeypatch, [[("prepare_delivery", {
+        "doc_ids": [doc.id], "method": "email", "recipient": "hr@example.com",
+        "role": "reader", "subject": "Onboarding", "message": "Please see the attachment."})]])
+    chat = FakeChat()
+    scope = {"channel": "telegram", "external_id": "42"}
+    await agent.run_agent(a, "email my passport", chat, **scope)
+    result = await agent.run_agent(a, "yes", chat, **scope)
+    assert "could not be confirmed" in result
+    assert "before creating another draft" in result
+    await agent.run_agent(a, "yes", chat, **scope)
+    assert len(calls) == 1
+
+
+async def test_oversized_email_is_not_sent(users, fake_drive, monkeypatch):
+    from app.services import delivery
+
+    a, _ = users
+    doc = await _doc(a, "Passport", "p")
+    sent = []
+
+    async def send(*args):
+        sent.append(args)
+
+    monkeypatch.setattr(delivery, "MAX_ATTACHMENT_BYTES", 1)
+    monkeypatch.setattr(delivery.outbound_email, "send_attachments", send)
+    _llm(monkeypatch, [[("prepare_delivery", {
+        "doc_ids": [doc.id], "method": "email", "recipient": "hr@example.com",
+        "role": "reader", "subject": "Onboarding", "message": "Please see the attachment."})]])
+    chat = FakeChat()
+    scope = {"channel": "telegram", "external_id": "42"}
+    await agent.run_agent(a, "email my passport", chat, **scope)
+    assert "Nothing was sent" in await agent.run_agent(a, "yes", chat, **scope)
+    assert not sent

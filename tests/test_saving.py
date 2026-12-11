@@ -3,7 +3,7 @@ from datetime import date
 import httpx
 import pytest
 
-from app.services import extract, saving
+from app.services import extract, filing, saving
 from app.integrations import drive
 from app.channels import Incoming
 from app.services.extract import DocMeta
@@ -19,7 +19,7 @@ async def user(db):
 
 @pytest.fixture
 def fake_drive(monkeypatch):
-    state = {"uploads": [], "trashed": [], "fail": None}
+    state = {"uploads": [], "locations": [], "trashed": [], "fail": None}
 
     async def upload(user_id, name, data, mime):
         if state["fail"]:
@@ -30,7 +30,13 @@ def fake_drive(monkeypatch):
     async def trash(user_id, file_id):
         state["trashed"].append(file_id)
 
+    async def upload_to_location(user_id, location, name, data, mime):
+        state["locations"].append(location)
+        file_id = await upload(user_id, name, data, mime)
+        return file_id, location, "folder-id"
+
     monkeypatch.setattr(drive, "upload", upload)
+    monkeypatch.setattr(drive, "upload_to_location", upload_to_location)
     monkeypatch.setattr(drive, "trash", trash)
     return state
 
@@ -39,7 +45,10 @@ def fake_drive(monkeypatch):
 def fake_describe(monkeypatch):
     async def describe(data, mime, filename, caption):
         return META, "units consumed"
+    async def choose_location(user_id, msg, meta, content):
+        return "Bills"
     monkeypatch.setattr(extract, "describe", describe)
+    monkeypatch.setattr(filing, "choose_location", choose_location)
 
 
 def _msg(name="bill.pdf", mime="application/pdf"):
@@ -54,7 +63,8 @@ async def test_saves_and_confirms_after_upload_and_insert(db, user, fake_drive, 
     assert row["content_text"] == "units consumed" and row["source_channel"] == "telegram"
     assert row["expires_on"] == date(2026, 12, 20)
     assert fake_drive["uploads"] == ["2026-12 Electricity Bill - TSSPDCL.pdf"]
-    assert chat.texts[-1] == "Saved: Electricity Bill"
+    assert fake_drive["locations"] == ["Bills"]
+    assert chat.texts[-1] == "Saved: Electricity Bill\nFolder: DocVault/Bills"
 
 
 async def test_saves_into_requested_location(db, user, fake_describe, monkeypatch):
@@ -126,11 +136,11 @@ async def test_unknown_type_saved_with_filename_only(db, user, fake_drive, monke
         raise AssertionError("LLM must not be called")
     monkeypatch.setattr(llm, "json_call", boom)
     chat = FakeChat({"F": b"PK\x03\x04docx"})
-    await saving.save_incoming_file(user, _msg("Rent Agreement.docx", "application/msword"), chat)
+    await saving.save_incoming_file(user, _msg("Rent Agreement.docx", "application/msword"), chat, location="")
     row = await db.fetchrow("select title, doc_type from documents")
     assert (row["title"], row["doc_type"]) == ("Rent Agreement", "other")
     assert fake_drive["uploads"][0].endswith(" Rent Agreement.docx")
-    assert chat.texts[-1] == "Saved: Rent Agreement"
+    assert chat.texts[-1] == "Saved: Rent Agreement\nFolder: DocVault"
 
 
 async def test_file_over_limit_after_download_refused(db, user, fake_drive, fake_describe, monkeypatch):

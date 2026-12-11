@@ -2,7 +2,6 @@ import base64
 import hashlib
 import hmac
 import logging
-import re
 import secrets
 import time
 from collections import deque
@@ -12,7 +11,7 @@ from datetime import date
 from fastapi import BackgroundTasks, FastAPI, Header, Query, Request, Response
 from fastapi.responses import PlainTextResponse
 
-from app.services import agent, auth, importer, reminders, saving
+from app.services import agent, auth, delivery, filing, importer, reminders, saving
 from app.integrations import alerts, drive
 from app import database as db
 from app.channels import Chat, Incoming, email, telegram, whatsapp
@@ -40,15 +39,6 @@ CHATS: dict[str, type] = {"telegram": telegram.TelegramChat, "whatsapp": whatsap
 
 def chat_for(channel: str, external_id: str) -> Chat:
     return CHATS[channel](external_id)
-
-
-def location_hint(text: str | None) -> str:
-    if not text:
-        return ""
-    match = re.search(r"\b(?:save|put|store)\b.{0,30}\b(?:in|under|to)\s+(.+)$", text.strip(), re.I)
-    if not match:
-        match = re.search(r"\b(?:folder|location)\s*[:=]\s*(.+)$", text.strip(), re.I)
-    return drive.clean_location(match.group(1).strip()) if match else ""
 
 
 # ponytail: per-process rate limit; move to Postgres/Redis if you run more than one instance
@@ -86,12 +76,19 @@ async def handle(msg: Incoming, chat: Chat) -> None:
         if _rate_limited(user_id):
             await chat.send_text("Slow down a little, try again in a minute.")
             return
+        if msg.file_ref or (msg.text or "").strip().startswith("/"):
+            pending_reply = await delivery.reply(user_id, msg.channel, msg.external_id, msg.text or "")
+            if pending_reply:
+                await chat.send_text(pending_reply)
+                return
+        if await filing.pending_reply(user_id, msg, chat):
+            return
         if msg.file_ref:
             if (msg.file_size or 0) > saving.MAX_FILE_BYTES:
                 await chat.send_text(saving.TOO_BIG)
                 return
             await chat.send_text("Got it, saving…")
-            await saving.save_incoming_file(user_id, msg, chat, location_hint(msg.caption))
+            await saving.save_incoming_file(user_id, msg, chat)
             return
         text = (msg.text or "").strip()
         if not text:
@@ -125,7 +122,8 @@ async def handle(msg: Incoming, chat: Chat) -> None:
             await auth.delete_account(user_id)
             await chat.send_text("Done. Your DocVault account is deleted; your files are still in your Drive.")
             return
-        await chat.send_text(await agent.run_agent(user_id, text, chat))
+        await chat.send_text(await agent.run_agent(
+            user_id, text, chat, channel=msg.channel, external_id=msg.external_id))
     except drive.DriveAuthError:
         link = await auth.create_link(msg.channel, msg.external_id)
         await chat.send_text(f"Your Drive got disconnected, reconnect here: {link}")
@@ -232,7 +230,7 @@ async def handle_email(user_id: int, payload: dict) -> None:
             if len(data) > saving.MAX_FILE_BYTES:
                 await reply_to.send_text(f"{name}: {saving.TOO_BIG}")
                 continue
-                await saving.save_incoming_file(user_id, msg, chat, location_hint(payload.get("Subject")))
+            await saving.save_incoming_file(user_id, msg, chat)
     except Exception:
         log.exception("email for user %s failed", user_id)
         await reply_to.send_text("Something went wrong saving your email's attachments, please try again.")

@@ -65,5 +65,6 @@ async def test_recent_chat_returns_last_n_oldest_first(db):
 async def test_public_excludes_content_and_drive_id(db):
     u = await _user(db)
     d = await _doc(u, "Electricity Bill", "a", content="secret text", doc_date=date(2026, 12, 5))
-    assert set(d.public()) == {"doc_id", "title", "doc_type", "doc_date", "issuer", "summary", "expires_on"}
+    assert set(d.public()) == {"doc_id", "title", "doc_type", "doc_date", "issuer", "summary", "expires_on",
+                               "location"}
     assert d.public()["doc_date"] == "2026-12-05"

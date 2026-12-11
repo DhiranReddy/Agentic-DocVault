@@ -6,7 +6,7 @@ from pathlib import PurePath
 
 import asyncpg
 
-from app.services import auth, docs, extract
+from app.services import auth, docs, extract, filing
 from app.integrations import drive
 from app.channels import Chat, Incoming
 
@@ -16,7 +16,7 @@ MAX_FILE_BYTES = 20 * 1024 * 1024
 TOO_BIG = "That file is over 20 MB, I can't take it yet."
 
 
-async def save_incoming_file(user_id: int, msg: Incoming, chat: Chat, location: str = "") -> None:
+async def save_incoming_file(user_id: int, msg: Incoming, chat: Chat, location: str | None = None) -> None:
     mime = msg.mime or "application/octet-stream"
     filename = msg.file_name or "document"
     ext = PurePath(filename).suffix or mimetypes.guess_extension(mime) or ""
@@ -30,6 +30,12 @@ async def save_incoming_file(user_id: int, msg: Incoming, chat: Chat, location: 
             await chat.send_text(f"Already saved as {existing.title}")
             return
         meta, content = await extract.describe(data, mime, filename, msg.caption)
+        if location is None:
+            try:
+                location = await filing.choose_location(user_id, msg, meta, content)
+            except filing.FolderSelectionError:
+                await filing.request_folder(user_id, msg, chat)
+                return
         name = extract.drive_name(meta, ext, date.today())
         if location:
             file_id, saved_location, folder_id = await drive.upload_to_location(
@@ -42,7 +48,7 @@ async def save_incoming_file(user_id: int, msg: Incoming, chat: Chat, location: 
             row = await docs.insert_doc(
                 user_id, drive_file_id=file_id, title=meta.title, mime=mime, size=len(data), sha256=sha,
                 doc_type=meta.doc_type, doc_date=meta.doc_date, issuer=meta.issuer, summary=meta.summary,
-                keywords=meta.keywords, content_text=content,                 source_channel=msg.channel,
+                keywords=meta.keywords, content_text=content, source_channel=msg.channel,
                 expires_on=meta.expires_on, location=saved_location, drive_folder_id=folder_id)
         except asyncpg.UniqueViolationError:  # same file raced in twice; keep the first
             try:
@@ -52,7 +58,8 @@ async def save_incoming_file(user_id: int, msg: Incoming, chat: Chat, location: 
             existing = await docs.find_by_hash(user_id, sha)
             await chat.send_text(f"Already saved as {existing.title if existing else meta.title}")
             return
-        await chat.send_text(f"Saved: {row.title}")
+        folder = f"DocVault/{saved_location}" if saved_location else "DocVault"
+        await chat.send_text(f"Saved: {row.title}\nFolder: {folder}")
     except drive.DriveAuthError:
         link = await auth.create_link(msg.channel, msg.external_id)
         await chat.send_text(f"Your Drive got disconnected, reconnect here: {link}")

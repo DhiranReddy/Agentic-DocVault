@@ -94,7 +94,7 @@ async def test_message_updates_last_seen(user, db, monkeypatch):
     from app.services import agent
     await db.execute("update chat_identities set last_seen_at = now() - interval '3 days'")
 
-    async def fake_agent(u, t, c):
+    async def fake_agent(u, t, c, **kwargs):
         return "ok"
     monkeypatch.setattr(agent, "run_agent", fake_agent)
     main._hits.clear()

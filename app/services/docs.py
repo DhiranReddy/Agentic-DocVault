@@ -114,6 +114,13 @@ async def recent_chat(user_id: int, limit: int = 10) -> list[tuple[str, str]]:
     return [(r["role"], r["content"]) for r in rows]
 
 
+async def recent_locations(user_id: int, limit: int = 30) -> list[str]:
+    rows = await pool().fetch(
+        "select location from documents where user_id=$1 and location <> '' "
+        "group by location order by max(created_at) desc limit $2", user_id, limit)
+    return [r["location"] for r in rows]
+
+
 async def save_bundle(user_id: int, name: str, doc_ids: list[int]) -> list[str]:
     """Create or replace the user's bundle called `name` (case-insensitive). Ignores ids that aren't theirs."""
     async with pool().acquire() as conn, conn.transaction():

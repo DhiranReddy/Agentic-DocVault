@@ -163,20 +163,26 @@ async def move_file(user_id: int, file_id: str, location: str) -> str:
     return normalized
 
 
-async def share_file(user_id: int, file_id: str, email: str, role: str = "reader") -> str:
+async def share_file(
+    user_id: int, file_id: str, email: str, role: str = "reader", message: str = "",
+) -> str:
     if role not in {"reader", "commenter"}:
         raise ValueError("role must be reader or commenter")
-    r = await _request(
-        user_id, "POST", f"{FILES}/{file_id}/permissions",
-        params={"sendNotificationEmail": "true", "fields": "id"},
-        json={"type": "user", "role": role, "emailAddress": email},
-    )
-    _check(r, file_id)
     r = await _request(
         user_id, "GET", f"{FILES}/{file_id}",
         params={"fields": "webViewLink"},
     )
-    return _check(r, file_id).json().get("webViewLink") or f"https://drive.google.com/file/d/{file_id}/view"
+    link = _check(r, file_id).json().get("webViewLink") or f"https://drive.google.com/file/d/{file_id}/view"
+    params = {"sendNotificationEmail": "true", "fields": "id"}
+    if message:
+        params["emailMessage"] = message
+    r = await _request(
+        user_id, "POST", f"{FILES}/{file_id}/permissions",
+        params=params,
+        json={"type": "user", "role": role, "emailAddress": email},
+    )
+    _check(r, file_id)
+    return link
 
 
 def _check(r, file_id: str):

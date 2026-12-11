@@ -159,9 +159,10 @@ async def test_move_and_share_file(db):
     ])
     perm = respx.post(f"{FILES}/f1/permissions").respond(json={"id": "perm"})
     await drive.move_file(u, "f1", "Taxes/2026")
-    link = await drive.share_file(u, "f1", "friend@example.com", "reader")
+    link = await drive.share_file(u, "f1", "friend@example.com", "reader", "Please review.")
     assert link == "https://drive.google.com/file/d/f1/view"
     assert move.calls[0].request.url.params["addParents"] == "dest"
     assert move.calls[0].request.url.params["removeParents"] == "old"
     assert json.loads(perm.calls[0].request.content) == {
         "type": "user", "role": "reader", "emailAddress": "friend@example.com"}
+    assert perm.calls[0].request.url.params["emailMessage"] == "Please review."

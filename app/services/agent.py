@@ -1,12 +1,11 @@
 import json
 import logging
 import mimetypes
-import re
 import time
 from datetime import date
 
-from app.services import docs, extract
-from app.integrations import drive, llm, outbound_email
+from app.services import delivery, docs, extract
+from app.integrations import drive, llm
 from app.channels import Chat
 from app.core.config import settings
 from app.services.extract import DocMeta
@@ -19,7 +18,6 @@ HISTORY_TURNS = 10
 CAP_REPLY = "I couldn't finish that, try asking more specifically."
 YES = {"yes", "y", "haan", "ha"}
 DELETE_CONFIRM_SECONDS = 300
-EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 # ponytail: in-memory; a restart just drops the pending delete, which is the safe direction
 _pending_delete: dict[int, tuple[int, float]] = {}  # user_id -> (doc_id, expires_at)
@@ -28,7 +26,7 @@ SYSTEM = """You are DocVault, a chat assistant that finds the user's saved docum
 Rules:
 - Always call search_docs before saying a document isn't there. If a search is empty, retry with synonyms
   (e.g. "rent agreement" -> "lease"), a broader query, or list_recent.
-- Exactly one clear match: call send_doc. Several plausible matches: reply with a short numbered list
+- For a request to retrieve a file, exactly one clear match: call send_doc. Several plausible matches: reply with a short numbered list
   (title and date) and ask which one.
 - Never invent documents. Only mention documents returned by tools.
 - For questions about what a document says (policy number, due amount, validity), find it, call read_doc,
@@ -39,8 +37,11 @@ Rules:
 - Numbers like XXXX XXXX 1234 are masked on purpose; say the full number is in the attached document.
 - delete_doc doesn't delete by itself; the user is asked to confirm.
 - move_doc moves a document to a named Drive folder path. search_docs can filter by location.
-- share_doc creates a Google Drive permission for a recipient email.
-- email_doc downloads the document and sends it as an attachment.
+- For requests to email or share documents, search for each requested document first. If a recipient,
+  delivery method, or document is ambiguous, ask the user instead of guessing.
+- Use prepare_delivery once with all selected documents, the recipient, a helpful draft message and,
+  for email, a subject. It only previews the draft; the user must approve it in the same chat.
+- Never claim a document was emailed or shared when only a draft was prepared.
 - Keep replies short; this is a chat app. Today's date is {today}."""
 
 
@@ -70,12 +71,14 @@ TOOLS = [
     _fn("move_doc", "Move a document to a named folder in Google Drive.", {
         **_ID, "location": {"type": "string", "description": "Destination folder path, such as Taxes/2026"}},
         ["doc_id", "location"]),
-    _fn("share_doc", "Share a document directly with a person's Google account.", {
-        **_ID, "email": {"type": "string"}, "role": {"type": "string", "enum": ["reader", "commenter"]}},
-        ["doc_id", "email"]),
-    _fn("email_doc", "Email a document as an attachment.", {
-        **_ID, "to_email": {"type": "string"}, "subject": {"type": "string"}},
-        ["doc_id", "to_email"]),
+    _fn("prepare_delivery", "Preview a draft to email attachments or share documents via Google Drive; never sends.",
+        {"method": {"type": "string", "enum": ["email", "drive"]},
+         "recipient": {"type": "string", "description": "One recipient's email address"},
+         "doc_ids": {"type": "array", "items": {"type": "integer"}, "minItems": 1, "maxItems": 10},
+         "subject": {"type": "string", "description": "Email subject; leave empty for Drive"},
+         "message": {"type": "string", "description": "Draft message to show and send"},
+         "role": {"type": "string", "enum": ["reader", "commenter"]}},
+        ["method", "recipient", "doc_ids", "subject", "message", "role"]),
 ]
 
 
@@ -90,11 +93,21 @@ def _ext(mime: str | None) -> str:
     return mimetypes.guess_extension(mime or "") or ""
 
 
-async def _run_tool(user_id: int, chat: Chat, name: str, raw_args: str, touched: dict[str, set]) -> dict:
+async def _run_tool(user_id: int, chat: Chat, name: str, raw_args: str, touched: dict[str, set],
+                    channel: str | None, external_id: str | None) -> dict:
     try:
         args = json.loads(raw_args or "{}")
     except json.JSONDecodeError:
         return {"error": "arguments were not valid JSON"}
+    if not isinstance(args, dict):
+        return {"error": "arguments must be a JSON object"}
+    if name == "prepare_delivery":
+        if not channel or not external_id:
+            return {"error": "Delivery drafts require an identified chat."}
+        result = await delivery.prepare(user_id, channel, external_id, chat, args)
+        if result.get("status") == "delivery_previewed":
+            _pending_delete.pop(user_id, None)
+        return result
     if name == "search_docs":
         rows = await docs.search_docs(user_id, str(args.get("query", "")), args.get("doc_type") or None,
                                       _date(args.get("date_from")), _date(args.get("date_to")),
@@ -105,7 +118,7 @@ async def _run_tool(user_id: int, chat: Chat, name: str, raw_args: str, touched:
         return {"results": [r.public() for r in await docs.list_recent(user_id, limit)]}
     if name in ("save_bundle", "send_bundle", "list_bundles"):
         return await _bundle_tool(user_id, chat, name, args, touched)
-    if name not in {"send_doc", "read_doc", "rename_doc", "delete_doc", "move_doc", "share_doc", "email_doc"}:
+    if name not in {"send_doc", "read_doc", "rename_doc", "delete_doc", "move_doc"}:
         return {"error": f"unknown tool {name}"}
     try:
         doc = await docs.get_doc(user_id, int(args.get("doc_id")))
@@ -176,22 +189,6 @@ async def _doc_tool(user_id: int, chat: Chat, name: str, args: dict, doc: docs.D
         await drive.move_file(user_id, doc.drive_file_id, normalized)
         await docs.move_doc(user_id, doc.id, normalized, folder_id)
         return {"status": "moved", "title": doc.title, "location": normalized}
-    if name == "share_doc":
-        email = str(args.get("email", "")).strip()
-        if not EMAIL_RE.fullmatch(email):
-            return {"error": "email is invalid"}
-        role = str(args.get("role", "reader"))
-        link = await drive.share_file(user_id, doc.drive_file_id, email, role)
-        return {"status": "shared", "title": doc.title, "email": email, "link": link}
-    if name == "email_doc":
-        email = str(args.get("to_email", "")).strip()
-        if not EMAIL_RE.fullmatch(email):
-            return {"error": "email is invalid"}
-        data = await drive.download(user_id, doc.drive_file_id)
-        subject = str(args.get("subject") or f"Document: {doc.title}").strip()
-        await outbound_email.send_attachment(
-            email, subject, f"{doc.title}{_ext(doc.mime)}", data, doc.mime or "application/octet-stream")
-        return {"status": "emailed", "title": doc.title, "email": email}
     _pending_delete[user_id] = (doc.id, time.time() + DELETE_CONFIRM_SECONDS)
     return {"status": "confirmation_required", "title": doc.title}
 
@@ -205,12 +202,12 @@ async def _confirmed_delete(user_id: int, doc_id: int) -> str:
     return f"Deleted {doc.title}."
 
 
-async def _converse(user_id: int, text: str, chat: Chat) -> str:
+async def _converse(user_id: int, text: str, chat: Chat, channel: str | None, external_id: str | None) -> str:
     history = await docs.recent_chat(user_id, HISTORY_TURNS)
     messages = [{"role": "system", "content": SYSTEM.format(today=date.today().isoformat())}]
     messages += [{"role": r, "content": c} for r, c in history] + [{"role": "user", "content": text}]
     touched: dict[str, set] = {"read": set(), "sent": set()}
-    reply = await _loop(user_id, chat, messages, touched)
+    reply = await _loop(user_id, chat, messages, touched, channel, external_id)
     # an answer read out of a document always comes with the document, so the user can check it
     for doc_id in touched["read"] - touched["sent"]:
         if doc := await docs.get_doc(user_id, doc_id):
@@ -221,7 +218,8 @@ async def _converse(user_id: int, text: str, chat: Chat) -> str:
     return reply
 
 
-async def _loop(user_id: int, chat: Chat, messages: list, touched: dict[str, set]) -> str:
+async def _loop(user_id: int, chat: Chat, messages: list, touched: dict[str, set],
+                channel: str | None, external_id: str | None) -> str:
     for _ in range(MAX_ROUNDS):
         resp = await llm.client().chat.completions.create(model=settings.llm_model, messages=messages, tools=TOOLS)
         m = resp.choices[0].message
@@ -231,20 +229,29 @@ async def _loop(user_id: int, chat: Chat, messages: list, touched: dict[str, set
             {"id": tc.id, "type": "function", "function": {"name": tc.function.name, "arguments": tc.function.arguments}}
             for tc in m.tool_calls]})
         for tc in m.tool_calls:
-            result = await _run_tool(user_id, chat, tc.function.name, tc.function.arguments, touched)
+            result = await _run_tool(user_id, chat, tc.function.name, tc.function.arguments, touched,
+                                     channel, external_id)
             messages.append({"role": "tool", "tool_call_id": tc.id, "content": json.dumps(result)})
-        if result.get("status") == "confirmation_required":
-            # ask from code so the question always names the document that "yes" will delete
-            return f"Delete {result['title']}? (yes/no)"
+            if result.get("status") == "confirmation_required":
+                return f"Delete {result['title']}? (yes/no)"
+            if result.get("status") == "delivery_previewed":
+                return "Please review the draft above."
+            if tc.function.name == "prepare_delivery" and "error" in result:
+                return f"Could not prepare the draft: {result['error']}"
     return CAP_REPLY
 
 
-async def run_agent(user_id: int, text: str, chat: Chat) -> str:
-    pending = _pending_delete.pop(user_id, None)
-    if pending and pending[1] > time.time() and text.strip().lower().strip(".!") in YES:
-        reply = await _confirmed_delete(user_id, pending[0])
-    else:
-        reply = await _converse(user_id, text, chat)
+async def run_agent(user_id: int, text: str, chat: Chat, *,
+                    channel: str | None = None, external_id: str | None = None) -> str:
+    reply = await delivery.reply(user_id, channel, external_id, text) if channel and external_id else None
+    if reply is None:
+        pending = _pending_delete.pop(user_id, None)
+        if pending and pending[1] > time.time() and text.strip().lower().strip(".!") in YES:
+            reply = await _confirmed_delete(user_id, pending[0])
+        elif text.strip().lower().strip(".!") in delivery.YES | delivery.NO:
+            reply = "There is no pending delivery in this chat."
+        else:
+            reply = await _converse(user_id, text, chat, channel, external_id)
     await docs.add_chat_message(user_id, "user", text)
     await docs.add_chat_message(user_id, "assistant", reply)
     return reply
