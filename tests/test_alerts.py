@@ -4,6 +4,7 @@ import json
 import logging
 
 import respx
+from types import SimpleNamespace
 
 from app.integrations import alerts
 from app.core.logging import event
@@ -45,3 +46,21 @@ async def test_alert_delivery_failure_is_logged_without_another_alert(monkeypatc
     await alerts.AdminAlertHandler()._send("safe event")
     assert observed[0][0][2] == "admin_alert_failed"
     assert observed[0][1]["alert"] is False
+
+
+@respx.mock
+async def test_first_error_sent_even_right_after_boot(monkeypatch):
+    # time.monotonic() counts from boot on Linux; a fresh CI machine or server can read under 60 s
+    monkeypatch.setattr(alerts, "settings", dataclasses.replace(alerts.settings, admin_telegram_chat_id="777"))
+    monkeypatch.setattr(alerts, "time", SimpleNamespace(monotonic=lambda: 5.0))
+    route = respx.post("https://api.telegram.org/botTT/sendMessage").respond(json={"ok": True})
+    handler = alerts.AdminAlertHandler()
+    log = logging.getLogger("test.alerts.boot")
+    log.addHandler(handler)
+    log.propagate = False
+    try:
+        event(log, logging.ERROR, "first_error")
+        await asyncio.sleep(0.05)
+    finally:
+        log.removeHandler(handler)
+    assert route.call_count == 1

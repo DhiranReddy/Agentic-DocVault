@@ -15,7 +15,7 @@ class AdminAlertHandler(logging.Handler):
 
     def __init__(self):
         super().__init__(level=logging.ERROR)
-        self._last = 0.0
+        self._last = float("-inf")  # monotonic() can be under 60 s right after boot
         self.setFormatter(SafeJsonFormatter())
 
     def emit(self, record: logging.LogRecord) -> None:
