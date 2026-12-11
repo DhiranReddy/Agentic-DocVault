@@ -1,7 +1,6 @@
 import json
 import logging
 import mimetypes
-import time
 from datetime import date
 
 from jsonschema import Draft202012Validator
@@ -12,6 +11,7 @@ from app.integrations import drive, llm
 from app.channels import Chat
 from app.core.config import settings
 from app.core.logging import event
+from app.database import pool
 from app.services.extract import DocMeta
 
 log = logging.getLogger(__name__)
@@ -21,10 +21,6 @@ READ_CHARS = 8_000
 HISTORY_TURNS = 10
 CAP_REPLY = "I couldn't finish that, try asking more specifically."
 YES = {"yes", "y", "haan", "ha"}
-DELETE_CONFIRM_SECONDS = 300
-
-# ponytail: in-memory; a restart just drops the pending delete, which is the safe direction
-_pending_delete: dict[int, tuple[int, float]] = {}  # user_id -> (doc_id, expires_at)
 
 SYSTEM = """You are DocVault, a chat assistant that finds the user's saved documents and sends them back.
 Rules:
@@ -73,7 +69,7 @@ async def _run_tool(user_id: int, chat: Chat, name: str, raw_args: str, touched:
             return {"error": "Delivery drafts require an identified chat."}
         result = await delivery.prepare(user_id, channel, external_id, chat, args)
         if result.get("status") == "delivery_previewed":
-            _pending_delete.pop(user_id, None)
+            await _take_pending_delete(user_id)
         return result
     if name == "search_docs":
         rows = await docs.search_docs(user_id, str(args.get("query", "")), args.get("doc_type") or None,
@@ -156,8 +152,16 @@ async def _doc_tool(user_id: int, chat: Chat, name: str, args: dict, doc: docs.D
         await drive.move_file(user_id, doc.drive_file_id, normalized)
         await docs.move_doc(user_id, doc.id, normalized, folder_id)
         return {"status": "moved", "title": doc.title, "location": normalized}
-    _pending_delete[user_id] = (doc.id, time.time() + DELETE_CONFIRM_SECONDS)
+    await pool().execute(
+        "insert into pending_deletes(user_id, doc_id) values($1, $2) on conflict(user_id) "
+        "do update set doc_id = excluded.doc_id, expires_at = now() + interval '5 minutes'", user_id, doc.id)
     return {"status": "confirmation_required", "title": doc.title}
+
+
+async def _take_pending_delete(user_id: int) -> int | None:
+    """Removes the user's pending delete; returns its doc ID if it hadn't expired."""
+    return await pool().fetchval(
+        "delete from pending_deletes where user_id=$1 returning case when expires_at > now() then doc_id end", user_id)
 
 
 async def _confirmed_delete(user_id: int, doc_id: int) -> str:
@@ -259,9 +263,9 @@ async def run_agent(user_id: int, text: str, chat: Chat, *,
                     channel: str | None = None, external_id: str | None = None) -> str:
     reply = await delivery.reply(user_id, channel, external_id, text) if channel and external_id else None
     if reply is None:
-        pending = _pending_delete.pop(user_id, None)
-        if pending and pending[1] > time.time() and text.strip().lower().strip(".!") in YES:
-            reply = await _confirmed_delete(user_id, pending[0])
+        pending = await _take_pending_delete(user_id)
+        if pending and text.strip().lower().strip(".!") in YES:
+            reply = await _confirmed_delete(user_id, pending)
         elif text.strip().lower().strip(".!") in delivery.YES | delivery.NO:
             reply = "There is no pending delivery in this chat."
         else:

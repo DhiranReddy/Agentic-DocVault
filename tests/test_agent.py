@@ -7,16 +7,16 @@ from app.integrations import drive, llm
 from tests.fakes import FakeChat, FakeLLM
 
 
-@pytest.fixture(autouse=True)
-def _clear_pending():
-    agent._pending_delete.clear()
-
-
 @pytest.fixture
 async def users(db):
     a = await db.fetchval("insert into users(google_sub) values('a') returning id")
     b = await db.fetchval("insert into users(google_sub) values('b') returning id")
     return a, b
+
+
+async def _pending(u):
+    from app.database import pool
+    return await pool().fetchval("select doc_id from pending_deletes where user_id=$1", u)
 
 
 async def _doc(u, title, sha, content="secret content text"):
@@ -99,7 +99,7 @@ async def test_cannot_touch_other_users_doc(users, fake_drive, monkeypatch):
     await agent.run_agent(a, "send doc", chat)
     assert chat.sent_files == []
     assert all(json.loads(r) == {"error": "not found"} for r in _tool_results(fake))
-    assert fake_drive["renamed"] == [] and a not in agent._pending_delete
+    assert fake_drive["renamed"] == [] and not await _pending(a)
 
 
 async def test_concurrent_agent_sessions_keep_users_and_chats_separate(users, fake_drive, monkeypatch):
@@ -158,7 +158,7 @@ async def test_delete_cancelled_by_other_text(users, fake_drive, monkeypatch):
     await agent.run_agent(a, "no", FakeChat())
     assert await docs.get_doc(a, d.id) is not None
     assert fake_drive["trashed"] == []
-    assert a not in agent._pending_delete
+    assert not await _pending(a)
 
 
 async def test_rename_updates_db_and_drive(users, fake_drive, monkeypatch):
@@ -501,3 +501,15 @@ async def test_oversized_email_is_not_sent(users, fake_drive, monkeypatch):
     await agent.run_agent(a, "email my passport", chat, **scope)
     assert "Nothing was sent" in await agent.run_agent(a, "yes", chat, **scope)
     assert not sent
+
+
+async def test_pending_delete_is_stored_so_any_server_can_confirm_it(users, fake_drive, monkeypatch, db):
+    a, _ = users
+    d = await _doc(a, "Electricity Bill", "x")
+    _llm(monkeypatch, [[("delete_doc", {"doc_id": d.id})]])
+    await agent.run_agent(a, "delete it", FakeChat())
+    assert await _pending(a) == d.id
+    await db.execute("update pending_deletes set expires_at = now() - interval '1 second'")
+    _llm(monkeypatch, ["Okay."])
+    await agent.run_agent(a, "yes", FakeChat())
+    assert await docs.get_doc(a, d.id) is not None and not await _pending(a)
