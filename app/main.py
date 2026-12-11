@@ -17,7 +17,7 @@ from app.services import agent, auth, delivery, filing, importer, jobs, reminder
 from app.integrations import alerts, drive
 from app import database as db
 from app.channels import Chat, Incoming, email, telegram, whatsapp
-from app.core.config import settings
+from app.core.config import missing_settings, settings
 from app.core.logging import configure_logging, event
 from app.core.security_headers import SecureFastAPI
 
@@ -189,6 +189,12 @@ async def _recover_jobs_forever() -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    missing = missing_settings(settings)
+    for name in missing:
+        # the setting's name is safe to log; its value never is
+        event(log, logging.CRITICAL if name == "database_url" else logging.WARNING, "setting_missing", reason=name)
+    if "database_url" in missing:
+        raise RuntimeError("DATABASE_URL is not set; see the Configuration section of README.md")
     try:
         await db.init_pool(settings.database_url)
     except Exception:

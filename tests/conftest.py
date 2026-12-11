@@ -1,5 +1,8 @@
 import os
 
+# Tests use only the values below, never a developer's own .env or config.yaml.
+os.environ["ENV_FILE"] = ""
+os.environ["CONFIG_FILE"] = ""
 os.environ.setdefault("FERNET_KEY", "x3LL1Yk1ZcG6pYw5d6wq7yqgS5sKqk0E1o3qkU9r0nE=")
 os.environ.setdefault("PUBLIC_BASE_URL", "https://docvault.test")
 os.environ.setdefault("TELEGRAM_BOT_TOKEN", "TT")
