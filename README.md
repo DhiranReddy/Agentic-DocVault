@@ -94,7 +94,8 @@ curl "https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/setWebhook" \
 1. Message your bot. It replies with a "Connect here" link. Sign in with Google and leave the Google Drive box ticked.
 2. The page says "Almost done". Tap **Finish in Telegram**, which sends a one-time code from your own chat, and the bot says "Connected!". (This step stops someone from forwarding you their sign-in link and getting your documents.)
 3. Forward it a PDF bill and a phone photo of a document.
-4. Check Google Drive: a `DocVault` folder should hold both, named like `2026-12 Electricity Bill - TSSPDCL.pdf`.
+4. The AI chooses a folder under `DocVault` using the document, your instructions, and existing indexed folders.
+   The bot tells you the saved location. If it cannot choose, it asks you for a folder before saving.
 5. Ask "electricity bill" and the file comes back. Try "rename it to Power Bill", then "delete it" → "yes".
 6. `/deleteaccount` removes everything DocVault stored. Your Drive files stay.
 
@@ -102,14 +103,14 @@ curl "https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/setWebhook" \
 
 | Send | What happens |
 |---|---|
-| any document or photo | saved to your Drive and indexed |
+| any document or photo | AI chooses a Drive folder, saves the file, and indexes it |
 | "electricity bill", "my passport and PAN" | the bot finds and sends them |
 | "what's my car insurance policy number?" | answered from the document's text, with the document attached |
 | "save my passport, photo and bank statement as Visa" / "send my Visa bundle" | bundles |
-| "save it in Taxes/2026" in the file caption | stores the file in that Drive folder |
+| "save it in Taxes/2026" in the file caption | asks the AI to use that Drive folder |
 | "move my passport to Identity/2026" | moves it and updates the location index |
-| "share my passport with friend@example.com" | grants Google Drive read access to that person |
-| "email my passport to friend@example.com" | sends the file as an attachment |
+| "share my passport with friend@example.com" | previews a Drive sharing request; grants access only after approval |
+| "email my passport and resume to friend@example.com" | previews a message and attachments; sends only after approval |
 | `/import` | pick files already in your Google Drive (Google asks you to sign in again) |
 | `/email`, `/email new` | your personal forwarding address (or a new one) |
 | `/reminders off`, `/reminders on` | expiry and due-date reminders, 30, 7 and 1 days before |
@@ -144,6 +145,21 @@ Uses [Postmark](https://postmarkapp.com) inbound, which is free for low volume a
 3. In the chat, send `/email` to get your personal address (`abc123+<code>@inbound.postmarkapp.com`). Forward bills there and the attachments are saved; inline logos are skipped.
 
 For outbound email, set `POSTMARK_SERVER_TOKEN` to the server API token and `POSTMARK_FROM_EMAIL` to a verified sender. Then ask the bot, for example: `email my passport to friend@example.com`.
+
+The bot previews the recipient, message, and up to 10 selected documents in the originating
+Telegram or WhatsApp chat. Email previews include the subject; Drive previews show the access
+level. Reply **yes** to approve exactly that draft or **no** to cancel. To change it, cancel
+and make a new request. Drafts expire after 15 minutes. Email attachments are limited to
+7 MiB total. Drive sharing sends a separate Google notification for each document. If a
+delivery cannot be confirmed, check with the recipient or Drive before trying again.
+
+The AI drafts the message and selects documents based on the chat request; no external delivery
+happens before approval. Folder selection also uses an AI model: it receives the masked document
+description and text excerpt, recent user chat messages, and the user's existing indexed folder
+names. It can reuse a folder or suggest a new one inside `DocVault`; the `drive.file` scope does
+not expose arbitrary Drive folders. If selection fails for a chat upload, reply with only a folder
+path, `.` for the root, or `/cancel` within 15 minutes. No file is uploaded until then. For an
+email attachment whose folder cannot be chosen, send the file in chat to select a folder.
 
 ## WhatsApp (phase 2)
 
