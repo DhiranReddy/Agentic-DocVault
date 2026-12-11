@@ -135,7 +135,7 @@ async def test_callback_bad_state_shows_error_and_links_nothing(db, client):
     token_route = respx.post(TOKEN_URL).respond(json={})
     r = await client.get("/auth/google/callback", params={"code": "c", "state": "bogus"})
     assert r.status_code == 400
-    assert "This link expired. Send /connect to the bot for a new one." in r.text
+    assert "This link has timed out." in r.text and "Send /connect to the bot for a new one." in r.text
     assert not token_route.called
     assert await db.fetchval("select count(*) from chat_identities") == 0
 

@@ -173,3 +173,7 @@ Built on 2026-12-11 and written down here afterwards.
 - **Pending confirmations live in Postgres** (`delivery_drafts`, `pending_deletes`), so a "yes" works whichever app instance receives it.
 - **Tools.** The agent's tools are declared once as an in-process MCP server (`app/services/mcp_tools.py`), which gives JSON schemas the model's arguments are validated against. It costs about 5 ms per message.
 - **Models (NVIDIA, as of 2026-12-11).** `LLM_MODEL=nvidia/nemotron-3.5-lightning-30b-a3b` (tool call in about 1 s). `LLM_VISION_MODEL=nvidia/nemotron-3.5-super-vl-120b-a12b`. `LLM_EXTRA_BODY={"chat_template_kwargs": {"enable_thinking": false}}` turns off thinking, which otherwise adds about 8 s to every call. `llama-3.3-70b` has been retired (HTTP 410).
+
+## Web pages (2026-12-11)
+
+One white, minimal layout (`app/pages.py`: `layout`, `card_page`, `problem`) for the home, privacy and terms pages, the sign-in finish page, the import page and every error page. It uses the Outfit font, one orange accent (#ff5a1f) and soft grey cards, and is responsive from 320 px phones up. The home page has a hero with a phone showing a real DocVault chat, five "I want to:" steps (tabs built from HTML radio inputs, no JavaScript), "Your Drive. Your files." and three cards. The finish page leads with one "Finish in Telegram" button; the one-time code sits behind "Button not working?" with a copy button. Fonts load from Google Fonts, and the privacy page says so.

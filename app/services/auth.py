@@ -10,6 +10,7 @@ from cryptography.fernet import Fernet
 from fastapi import APIRouter
 from fastapi.responses import HTMLResponse, RedirectResponse
 
+from app import pages
 from app.core.config import settings
 from app.core.logging import event
 from app.database import pool
@@ -20,10 +21,9 @@ router = APIRouter()
 SCOPES = "openid email https://www.googleapis.com/auth/drive.file"
 TOKEN_URL = "https://oauth2.googleapis.com/token"
 REVOKE_URL = "https://oauth2.googleapis.com/revoke"
-EXPIRED_PAGE = "This link expired. Send /connect to the bot for a new one."
+
 DRIVE_SCOPE = "https://www.googleapis.com/auth/drive.file"
-NO_DRIVE_PAGE = ("DocVault needs access to Google Drive to save your documents. "
-                 "Please send /connect to the bot for a new link, and tick the Google Drive box this time.")
+
 # "/start link_<code>" arrives from a Telegram deep link; plain "link_<code>" from WhatsApp or typed by hand
 LINK_RE = re.compile(r"^(?:/start\s+)?link_([A-Za-z0-9_-]{8,64})$")
 
@@ -144,7 +144,7 @@ async def google_start(t: str):
     purpose = await pool().fetchval(
         "select purpose from link_tokens where token=$1 and used_at is null and expires_at > now()", t)
     if not purpose:
-        return HTMLResponse(EXPIRED_PAGE, status_code=400)
+        return _expired()
     importing = purpose == "import"  # only needs a short-lived token for the picker, not a new refresh token
     q = urlencode({
         "client_id": settings.google_client_id,
@@ -173,31 +173,39 @@ async def _exchange_code(code: str) -> dict | None:
     return r.json()
 
 
-def _finish_page(channel: str, code: str) -> str:
+def _expired() -> HTMLResponse:
+    return pages.problem("This link has timed out.", "Sign-in links last 15 minutes to keep your Drive safe. "
+                         "Send /connect to the bot for a new one.", label="Link expired")
+
+
+def _finish_page(channel: str, code: str) -> HTMLResponse:
     app_name = "WhatsApp" if channel == "whatsapp" else "Telegram"
-    link = deep_link(channel, code)
-    return f"""<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>DocVault</title><body style="font-family:system-ui;max-width:28rem;margin:3rem auto;padding:0 1rem">
-<h2>Almost done</h2>
-<p>Tap the button to finish in your own {app_name} chat with DocVault.</p>
-<p><a href="{link}" style="display:inline-block;padding:.8rem 1.2rem;background:#2563eb;color:#fff;border-radius:.5rem;text-decoration:none">Finish in {app_name}</a></p>
-<p>If the button doesn't work, send this message to the DocVault bot yourself:<br><code>link_{code}</code></p>
-<p><b>Never send this code to anyone else.</b> Whoever sends it gets access to your documents. It expires in 15 minutes.</p>
-</body>"""
+    where = f"@{settings.telegram_bot_username}" if channel == "telegram" else "the DocVault WhatsApp number"
+    body = f"""<div class="ok">Google Drive connected</div>
+<p style="margin-top:14px">Now open {app_name}, so DocVault knows which chat is yours.</p>
+<a class="btn primary block" href="{deep_link(channel, code)}">Finish in {app_name}</a>
+<details class="help"><summary>Button not working?</summary>
+<p>Send this message to {pages.escape(where)} yourself:</p>
+<div class="code"><span>link_{code}</span><button type="button" data-code="link_{code}"
+ onclick="navigator.clipboard.writeText(this.dataset.code).then(()=>this.textContent='Copied')">Copy</button></div></details>
+<p class="fine">This code works once and expires in 15 minutes. Never send it to anyone else: whoever sends it gets your documents.</p>"""
+    return pages.card_page("DocVault: almost done", "Almost done", "One last tap.", body)
 
 
 @router.get("/auth/google/callback")
 async def google_callback(state: str, code: str | None = None, error: str | None = None):
     ident = await consume_link_token(state)
     if not ident:
-        return HTMLResponse(EXPIRED_PAGE, status_code=400)
+        return _expired()
     if error or not code:
-        return HTMLResponse("Sign-in was cancelled. Send /connect to the bot to try again.", status_code=400)
+        return pages.problem("Sign-in was cancelled.", "Nothing was changed. Send /connect to the bot to try again.")
     tok = await _exchange_code(code)
     if tok is None:
-        return HTMLResponse("Google sign-in failed. Send /connect to the bot to try again.", status_code=400)
+        return pages.problem("Google sign-in didn't work.", "Send /connect to the bot to try again.")
     if DRIVE_SCOPE not in tok.get("scope", "").split():
-        return HTMLResponse(NO_DRIVE_PAGE, status_code=400)
+        return pages.problem("DocVault needs Google Drive.", "DocVault saves your documents in your own Google Drive. "
+                             "Send /connect to the bot for a new link, and tick the Google Drive box this time.",
+                             label="Drive access missing")
     claims = _jwt_payload(tok["id_token"])
     channel, external_id, purpose = ident
     event(log, logging.INFO, "google_sign_in_completed", channel=channel)
@@ -212,7 +220,7 @@ async def google_callback(state: str, code: str | None = None, error: str | None
         claims["sub"], claims.get("email"), encrypt(refresh) if refresh else None)
     # Don't link the chat that asked for the sign-in link: a link can be forwarded to someone else
     # (phishing). Link whichever chat sends back the one-time code shown only to the person who signed in.
-    return HTMLResponse(_finish_page(channel, await create_link_code(user_id)))
+    return _finish_page(channel, await create_link_code(user_id))
 
 
 async def _import_page(channel: str, external_id: str, google_sub: str, access_token: str) -> HTMLResponse:
@@ -220,12 +228,11 @@ async def _import_page(channel: str, external_id: str, google_sub: str, access_t
         "select u.id from users u join chat_identities c on c.user_id = u.id "
         "where c.channel=$1 and c.external_id=$2 and u.google_sub=$3", channel, external_id, google_sub)
     if user_id is None:  # signed in with a different Google account than the vault's (or a leaked link)
-        return HTMLResponse("Please sign in with the Google account that's connected to DocVault. "
-                            "Send /import to the bot to try again.", status_code=403)
+        return pages.problem("That's a different Google account.",
+                             "Please sign in with the Google account that's connected to DocVault. "
+                             "Send /import to the bot to try again.", label="Wrong account", status_code=403)
     code = await create_link_code(user_id, purpose="import")
-    return HTMLResponse(f"""<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>DocVault import</title><body style="font-family:system-ui;max-width:32rem;margin:3rem auto;padding:0 1rem">
-<h2>Add files from your Google Drive</h2><p id="status">Opening the file picker…</p>
+    return pages.card_page("DocVault: import", "Import", "Add files from your Drive", f"""<p id="status">Opening the Google file picker…</p>
 <script>
 const CODE = "{code}";
 function picked(data) {{
@@ -245,4 +252,4 @@ function start() {{
     .setOAuthToken("{access_token}").setDeveloperKey("{settings.google_api_key}").setAppId("{settings.google_app_id}")
     .setCallback(picked).build().setVisible(true));
 }}
-</script><script src="https://apis.google.com/js/api.js" onload="start()"></script></body>""")
+</script><script src="https://apis.google.com/js/api.js" onload="start()"></script>""")
