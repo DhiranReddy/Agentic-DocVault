@@ -1,10 +1,11 @@
+import asyncio
 import base64
+import dataclasses
 import hashlib
 import hmac
 import logging
 import secrets
 import time
-from collections import deque
 from contextlib import asynccontextmanager
 from datetime import date
 
@@ -12,7 +13,7 @@ from fastapi import BackgroundTasks, FastAPI, Header, Query, Request, Response
 from fastapi.responses import PlainTextResponse
 
 from app import pages
-from app.services import agent, auth, delivery, filing, importer, reminders, saving
+from app.services import agent, auth, delivery, filing, importer, jobs, reminders, saving
 from app.integrations import alerts, drive
 from app import database as db
 from app.channels import Chat, Incoming, email, telegram, whatsapp
@@ -23,7 +24,8 @@ from app.core.security_headers import SecureFastAPI
 configure_logging(settings.log_level, alerts.AdminAlertHandler())
 log = logging.getLogger(__name__)
 
-RATE_LIMIT, RATE_WINDOW = 30, 60.0
+RATE_LIMIT = 30  # messages per minute
+JOB_RECOVERY_INTERVAL = 60.0
 
 WELCOME = ("Hi! I'm DocVault. I save your documents to your own Google Drive and find them for you later. "
            "I keep each doc's name, summary and text so I can search it; the files stay in your Drive. "
@@ -41,21 +43,30 @@ def chat_for(channel: str, external_id: str) -> Chat:
     return CHATS[channel](external_id)
 
 
-# ponytail: per-process rate limit; move to Postgres/Redis if you run more than one instance
-_hits: dict[object, deque] = {}
-
-
-def _rate_limited(key: object, limit: int = RATE_LIMIT) -> bool:
-    now, q = time.monotonic(), _hits.setdefault(key, deque())
-    while q and q[0] <= now - RATE_WINDOW:
-        q.popleft()
-    if len(q) >= limit:
-        return True
-    q.append(now)
-    return False
+async def _rate_limited(key: str, limit: int = RATE_LIMIT) -> bool:
+    """Shared by all app instances: fixed one-minute windows in Postgres."""
+    hits = await db.pool().fetchval(
+        "insert into rate_limits(key, window_start, hits) values($1, now(), 1) "
+        "on conflict(key) do update set "
+        "window_start = case when rate_limits.window_start <= now() - interval '1 minute' "
+        "then now() else rate_limits.window_start end, "
+        "hits = case when rate_limits.window_start <= now() - interval '1 minute' "
+        "then 1 else rate_limits.hits + 1 end "
+        "returning hits", key)
+    return hits > limit
 
 
 async def handle(msg: Incoming, chat: Chat) -> None:
+    started = time.monotonic()
+    try:
+        await _handle(msg, chat)
+    finally:
+        event(log, logging.INFO, "chat_message_handled", channel=msg.channel,
+              outcome="file" if msg.file_ref else "text",
+              duration_ms=round((time.monotonic() - started) * 1000, 2))
+
+
+async def _handle(msg: Incoming, chat: Chat) -> None:
     try:
         if msg.text and (m := auth.LINK_RE.match(msg.text.strip())):
             user_id = await auth.redeem_link_code(m.group(1))
@@ -68,13 +79,13 @@ async def handle(msg: Incoming, chat: Chat) -> None:
             return
         user_id = await auth.user_for_identity(msg.channel, msg.external_id)
         if user_id is None:
-            if _rate_limited((msg.channel, msg.external_id), UNLINKED_LIMIT):
+            if await _rate_limited(f"chat:{msg.channel}:{msg.external_id}", UNLINKED_LIMIT):
                 event(log, logging.WARNING, "chat_rate_limited", channel=msg.channel)
                 return  # don't answer spam from strangers
             welcome = WELCOME.format(link=await auth.create_link(msg.channel, msg.external_id))
             await chat.send_text(welcome + (" Then send your document again." if msg.file_ref else ""))
             return
-        if _rate_limited(user_id):
+        if await _rate_limited(f"user:{user_id}"):
             event(log, logging.WARNING, "chat_rate_limited", channel=msg.channel)
             await chat.send_text("Slow down a little, try again in a minute.")
             return
@@ -142,13 +153,38 @@ async def _first_time(msg: Incoming) -> bool:
         msg.channel, msg.update_id) is not None
 
 
+async def _start_job(background: BackgroundTasks, kind: str, payload: dict, user_id: int | None = None) -> None:
+    job_id = await jobs.enqueue(kind, payload, user_id)
+    background.add_task(jobs.run, job_id, kind, payload, _run_job)
+
+
+async def _run_job(kind: str, payload: dict) -> None:
+    if kind == "chat":
+        msg = Incoming(**payload)
+        await handle(msg, chat_for(msg.channel, msg.external_id))
+    elif kind == "email":
+        await handle_email(payload["user_id"], payload["email"])
+    elif kind == "import":
+        await importer.import_files(payload["user_id"], payload["ids"],
+                                    chat_for(payload["channel"], payload["external_id"]))
+
+
 async def _dispatch(msg: Incoming | None, background: BackgroundTasks) -> None:
     if msg:
         if await _first_time(msg):
             event(log, logging.INFO, "chat_update_received", channel=msg.channel)
-            background.add_task(handle, msg, chat_for(msg.channel, msg.external_id))
+            await _start_job(background, "chat", dataclasses.asdict(msg))
         else:
             event(log, logging.DEBUG, "duplicate_update_ignored", channel=msg.channel)
+
+
+async def _recover_jobs_forever() -> None:
+    while True:
+        try:
+            await jobs.recover(_run_job)
+        except Exception:
+            event(log, logging.ERROR, "job_recovery_failed", exc_info=True)
+        await asyncio.sleep(JOB_RECOVERY_INTERVAL)
 
 
 @asynccontextmanager
@@ -158,10 +194,12 @@ async def lifespan(app: FastAPI):
     except Exception:
         event(log, logging.CRITICAL, "database_startup_failed", exc_info=True)
         raise
+    recovery = asyncio.create_task(_recover_jobs_forever())
     event(log, logging.INFO, "application_started")
     try:
         yield
     finally:
+        recovery.cancel()
         await db.pool().close()
         event(log, logging.INFO, "application_stopped")
 
@@ -265,7 +303,9 @@ async def email_webhook(request: Request, background: BackgroundTasks, authoriza
     user_id = await db.pool().fetchval(
         "select id from users where email_code=$1", (payload.get("MailboxHash") or "").lower())
     if user_id is not None and await _first_time(Incoming("email", "", str(payload.get("MessageID")))):
-        background.add_task(handle_email, user_id, payload)
+        # keep only what handle_email needs; the job row is deleted once it's processed
+        kept = {k: payload.get(k) for k in ("MessageID", "Subject", "Attachments")}
+        await _start_job(background, "email", {"user_id": user_id, "email": kept}, user_id)
     return {"ok": True}
 
 
@@ -282,5 +322,7 @@ async def import_done(request: Request, background: BackgroundTasks):
     ident = user_id and await auth.latest_identity(user_id)
     if not ident:
         return Response(status_code=400)
-    background.add_task(importer.import_files, user_id, ids, chat_for(*ident))
+    channel, external_id = ident
+    await _start_job(background, "import",
+                     {"user_id": user_id, "ids": ids, "channel": channel, "external_id": external_id}, user_id)
     return {"ok": True}

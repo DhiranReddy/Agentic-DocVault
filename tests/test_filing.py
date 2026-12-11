@@ -14,7 +14,6 @@ async def user(db):
     user_id = await db.fetchval("insert into users(google_sub) values('owner') returning id")
     await db.execute("insert into chat_identities(channel, external_id, user_id) values('telegram','42',$1)",
                      user_id)
-    main._hits.clear()
     return user_id
 
 

@@ -15,7 +15,6 @@ AUTH = {"Authorization": "Basic " + base64.b64encode(b"postmark:pmsecret").decod
 async def user(db):
     uid = await db.fetchval("insert into users(google_sub) values('g') returning id")
     await db.execute("insert into chat_identities(channel, external_id, user_id) values('telegram','42',$1)", uid)
-    main._hits.clear()
     return uid
 
 

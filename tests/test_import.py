@@ -27,7 +27,6 @@ def _id_token(sub):
 async def user(db):
     uid = await db.fetchval("insert into users(google_sub) values('owner') returning id")
     await db.execute("insert into chat_identities(channel, external_id, user_id) values('telegram','42',$1)", uid)
-    main._hits.clear()
     return uid
 
 

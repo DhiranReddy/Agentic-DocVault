@@ -28,7 +28,6 @@ async def test_webhook_draft_and_approval_sends_once(db, monkeypatch, channel):
     monkeypatch.setattr(llm, "client", lambda: fake)
     chat = FakeChat()
     monkeypatch.setattr(main, "chat_for", lambda *_: chat)
-    main._hits.clear()
     sent = []
 
     async def download(user, file_id):
@@ -73,7 +72,6 @@ async def test_upload_ai_filing_retrieve_and_approved_email(db, monkeypatch):
     await db.execute("insert into chat_identities(channel, external_id, user_id) values('telegram','42',$1)", user_id)
     chat = FakeChat({"F": b"resume bytes"})
     monkeypatch.setattr(main, "chat_for", lambda *_: chat)
-    main._hits.clear()
 
     async def describe(*args):
         return extract.DocMeta("Resume", "other", None, "", "Employment history", ""), "Resume details"

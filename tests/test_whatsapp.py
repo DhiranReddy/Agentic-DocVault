@@ -121,7 +121,6 @@ async def test_same_user_across_channels_sees_same_docs(db, monkeypatch):
     async def download(u, file_id):
         return b"PDF"
     monkeypatch.setattr(drive, "download", download)
-    main._hits.clear()
     chat = FakeChat()
     await main.handle(Incoming("whatsapp", "9199", "w1", text="electricity bill"), chat)
     assert chat.sent_files == [("Electricity Bill.pdf", b"PDF", "application/pdf")]

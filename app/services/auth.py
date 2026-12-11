@@ -63,6 +63,7 @@ async def cleanup() -> None:
     await pool().execute("delete from processed_updates where seen_at < now() - interval '7 days'")
     await pool().execute("delete from delivery_drafts where expires_at <= now()")
     await pool().execute("delete from pending_filings where expires_at <= now()")
+    await pool().execute("delete from rate_limits where window_start < now() - interval '1 hour'")
 
 
 async def consume_link_token(token: str) -> tuple[str, str, str] | None:

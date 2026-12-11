@@ -20,11 +20,6 @@ def client():
     return httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://test")
 
 
-@pytest.fixture(autouse=True)
-def _reset_rate_limit():
-    main._hits.clear()
-
-
 @pytest.fixture
 async def linked_user(db):
     uid = await db.fetchval("insert into users(google_sub) values('g') returning id")

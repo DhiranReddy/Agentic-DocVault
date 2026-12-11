@@ -55,7 +55,6 @@ async def test_reminds_at_30_7_1_days_once_each(user, chats):
 async def test_reminders_off(user, chats, db):
     await _doc(user, "Passport", 7)
     chat = FakeChat()
-    main._hits.clear()
     await main.handle(Incoming("telegram", "42", "1", text="/reminders off"), chat)
     assert chat.texts == [main.REMINDERS_OFF]
     assert await reminders.run(TODAY, chats) == 0
@@ -97,7 +96,6 @@ async def test_message_updates_last_seen(user, db, monkeypatch):
     async def fake_agent(u, t, c, **kwargs):
         return "ok"
     monkeypatch.setattr(agent, "run_agent", fake_agent)
-    main._hits.clear()
     await main.handle(Incoming("telegram", "42", "1", text="hi"), FakeChat())
     assert await db.fetchval("select last_seen_at > now() - interval '1 minute' from chat_identities")
 
