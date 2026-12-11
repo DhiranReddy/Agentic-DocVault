@@ -11,6 +11,7 @@ from datetime import date
 from fastapi import BackgroundTasks, FastAPI, Header, Query, Request, Response
 from fastapi.responses import PlainTextResponse
 
+from app import pages
 from app.services import agent, auth, delivery, filing, importer, reminders, saving
 from app.integrations import alerts, drive
 from app import database as db
@@ -167,6 +168,7 @@ async def lifespan(app: FastAPI):
 
 app = SecureFastAPI(lifespan=lifespan)
 app.include_router(auth.router)
+app.include_router(pages.router)
 
 
 @app.get("/healthz")

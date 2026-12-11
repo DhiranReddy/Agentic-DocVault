@@ -31,6 +31,8 @@ class Settings:
     google_app_id: str = ""
     postmark_server_token: str = ""
     postmark_from_email: str = ""
+    operator_name: str = ""
+    contact_email: str = ""
 
 
 settings = Settings(**{f.name: os.environ.get(f.name.upper(), f.default) for f in fields(Settings)})
