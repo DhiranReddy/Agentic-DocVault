@@ -68,6 +68,7 @@ Each channel is one small adapter with four functions: parse incoming → `{chan
 
 1. The webhook receives a file. Reply "Got it, saving…" right away, return 200, and continue in a FastAPI `BackgroundTasks` task.
    *(ponytail: a task in flight is lost if the process restarts; move to a real queue once that actually costs users docs.)*
+   *(2026-12-11: work is now stored in a Postgres `jobs` table before it runs and retried after a restart.)*
 2. Download from the channel. Compute sha256. If the user already has that hash, reply "Already saved as <name>" and stop.
 3. Extract:
    - PDF with a text layer → extract text with `pypdf`.
@@ -154,3 +155,11 @@ Built after v1, at the user's request. Two of these were v1 non-goals: answering
 - **Email in.** Postmark inbound. Per-user address `<inbox>+<code>@…` (rotate with `/email new`), basic-auth webhook, deduped on MessageID, inline images and signatures skipped, at most 10 attachments, confirmations sent to the user's latest chat.
 - **Drive import.** `/import` sends a link that re-runs Google sign-in (online access) and refuses a Google account other than the vault owner's. It then shows the Google Picker with an import-only code (separate `purpose`; it can't link a chat). Picked files are indexed in place: no upload. Google-native files, trashed files, files over 20 MB and duplicates are skipped.
 - **Bundles.** `save_bundle` (case-insensitive name, replaced on save; other users' doc IDs ignored), `send_bundle`, `list_bundles`. Deleting a doc removes it from its bundles.
+
+## Launch readiness (2026-12-11)
+
+- **Durable jobs.** Chat updates, inbound emails and Drive imports are inserted into `jobs` (leased for 10 minutes, renewed every minute while running) before running and deleted when done. A loop in the app retries expired leases every minute, up to 3 attempts. Delivery is at-least-once: a retried message may get a late or repeated reply. Handler exceptions are not retried, because handlers already tell the user.
+- **Shared rate limit.** The 30-per-minute user limit and 5-per-minute unlinked-chat limit use fixed one-minute windows in Postgres, so they hold across instances.
+- **Public pages.** `/`, `/privacy` and `/terms` (needed for Google brand verification). The privacy page lists only the providers that are configured and names the LLM host.
+- **Packaging.** GitHub Actions CI, and the image trusts forwarded headers only from `FORWARDED_ALLOW_IPS`.
+- **Measuring success.** Every handled message logs `chat_message_handled` with `duration_ms`; `scripts/check_success.py` reports p50/p95 reply time from logs and first-result search accuracy from labelled queries.

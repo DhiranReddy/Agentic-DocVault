@@ -7,16 +7,21 @@ A chat bot that saves the documents you forward it into **your own Google Drive*
 ```text
 app/
   main.py                 FastAPI app, webhooks, and chat orchestration
+  pages.py                Public home, privacy policy, and terms pages
   core/                   Runtime configuration and shared application settings
   database/               PostgreSQL pool and ordered SQL migrations
-  services/               Authentication, document, extraction, and chat use cases
+  services/               Authentication, document, extraction, jobs, and chat use cases
   integrations/           Google Drive, LLM, email, and alert provider clients
   channels/               Telegram, WhatsApp, and inbound-email adapters
 tests/                    Automated tests and test helpers
+scripts/                  Operational checks (search accuracy, reply time)
 docs/                     Design specifications and project notes
+.github/workflows/ci.yml  Tests against Postgres and a Docker build on every push
 ```
 
-The repository is currently backend-only; there is no separate frontend application.
+The repository is backend-only. End users don't install anything: they message the bot in Telegram or
+WhatsApp. The server also serves a small public home page (`/`), privacy policy (`/privacy`) and terms
+(`/terms`), which Google requires before the sign-in screen can be published.
 
 - Telegram works now. WhatsApp is phase 2.
 - Python + FastAPI + Neon Postgres. The AI model can be any OpenAI-compatible endpoint (NVIDIA's free API during development).
@@ -54,6 +59,9 @@ Copy `.env.example` to `.env` and fill it in. `.env` is git-ignored, so never co
 | `GOOGLE_API_KEY`, `GOOGLE_APP_ID` | For `/import` (step 2) |
 | `POSTMARK_INBOUND_ADDRESS`, `POSTMARK_WEBHOOK_SECRET` | For forwarding docs by email (see Email) |
 | `POSTMARK_SERVER_TOKEN`, `POSTMARK_FROM_EMAIL` | Optional; enables outbound document email from chat |
+| `OPERATOR_NAME` | Who runs the service (person or company), shown on the privacy and terms pages |
+| `CONTACT_EMAIL` | Support address shown on the public pages; Google's consent screen asks for one too |
+| `FORWARDED_ALLOW_IPS` | Docker only. Proxy addresses whose `X-Forwarded-*` headers are trusted (default `127.0.0.1`); see Deploy |
 
 ## 2. Google Cloud setup (one time)
 
@@ -79,7 +87,9 @@ set -a; source .env; set +a
 uv run uvicorn app.main:app --reload --port 8000
 ```
 
-The database tables are created automatically on startup.
+Create the Postgres database yourself (for example `createdb docvault`) and point `DATABASE_URL` at it.
+Every time the server starts, it applies any migrations in `app/database/migrations/` that haven't run on
+that database yet, in order, so tables are created and upgraded automatically.
 Alternatively, `pip install -r requirements.txt` installs the pinned direct runtime and test
 dependencies. After dependency changes, run `uv lock --upgrade` and update the direct pins in
 `requirements.txt` to match `uv.lock`.
@@ -135,9 +145,12 @@ Government ID and card numbers (Aadhaar, PAN, passport, 16-digit cards) are mask
 The `Dockerfile` works on Render, Fly and Railway. They all set `$PORT`.
 
 The app adds security headers to HTTP responses, including HSTS for HTTPS requests.
-The Dockerfile currently trusts forwarded headers from any proxy. Restrict backend access
-to a trusted ingress that overwrites these headers, or configure Uvicorn to trust only
-your proxy addresses. The Content Security Policy limits framing, base URLs, and plugins
+The Docker image trusts `X-Forwarded-*` headers only from `FORWARDED_ALLOW_IPS` (default
+`127.0.0.1`). Behind a platform proxy, set it to the proxy's addresses, or to `*` only when that proxy
+overwrites these headers and is the sole way to reach the container (true on Render, Fly and Railway).
+Otherwise the app sees `http` instead of `https` and skips HSTS.
+**Upgrading an existing deploy:** add `FORWARDED_ALLOW_IPS=*`, which the image used to hard-code.
+The Content Security Policy limits framing, base URLs, and plugins
 but does not restrict scripts, so Google Picker and the API documentation continue to
 work; it is not a full script-level XSS defense.
 
@@ -149,6 +162,11 @@ with a generic event to avoid leaking provider data. Uvicorn access logging is d
 in the Docker command in favor of these request logs. Configure log retention in your
 hosting platform. Optional admin Telegram alerts use the same sanitized format.
 
+Incoming messages, forwarded emails and Drive imports are stored as jobs in Postgres before they run,
+and deleted when they finish. If the server restarts mid-job, the job is retried about 10 minutes
+later (up to 3 attempts), so a retried message can occasionally get a late or repeated reply.
+The per-user rate limit (30 messages a minute) is also kept in Postgres, so it holds across instances.
+
 1. Create a web service from this repo with the Dockerfile, and add every variable from `.env`.
 2. Set `PUBLIC_BASE_URL` to the service URL. Update the Google redirect URI and the API-key referrer, then run the `setWebhook` command again.
 3. Call the daily job once a day. On Render, add a Cron Job (`0 3 * * *`); anywhere else, use GitHub Actions or cron-job.org:
@@ -156,9 +174,33 @@ hosting platform. Optional admin Telegram alerts use the same sanitized format.
    curl -X POST "$PUBLIC_BASE_URL/cron/daily" -H "X-Cron-Secret: $CRON_SECRET"
    ```
    It sends reminders and clears out expired sign-in links.
-4. Before real users, switch `LLM_*` to a paid endpoint. NVIDIA's free catalog is for evaluation only. Any OpenAI-compatible provider works; only the env vars change.
+4. Before real users, switch `LLM_*` to a paid endpoint. NVIDIA's free catalog is for evaluation only. Any OpenAI-compatible provider works; only the env vars change. Pick one whose terms say API data isn't used for training, since the privacy page promises that.
 
 **Database changes:** add a new file `app/database/migrations/NNN_description.sql`. It runs once, in order, at startup. Never edit a file that has already run.
+
+## Launch checklist
+
+To open the bot to the public:
+
+1. **Domain.** Point a domain you own at the service and set `PUBLIC_BASE_URL` to it. Set `OPERATOR_NAME`
+   and `CONTACT_EMAIL`, then check `/`, `/privacy` and `/terms`, and have someone qualified review the
+   privacy and terms text for your situation.
+2. **Google.** While the OAuth consent screen is in *Testing*, only listed test users (up to 100) can sign
+   in and their Drive access expires after 7 days. On the consent screen, add the home page, privacy
+   policy and terms URLs, the logo, and the domain (verified in Search Console), then **Publish app** and
+   submit for brand verification. `drive.file` doesn't need a security assessment.
+3. **Telegram.** In BotFather, set the description, about text, profile photo and commands (`/setcommands`).
+   Share `https://t.me/<bot username>` or the button on your home page.
+4. **WhatsApp.** Complete Meta business verification, add a production number with an approved display
+   name, use a permanent System User token, and get the reminder template approved. The home page shows
+   a WhatsApp button once `WHATSAPP_TOKEN` and `WHATSAPP_DISPLAY_NUMBER` are set.
+5. **Email (optional).** Request Postmark account approval to send to any address.
+6. **Operations.** Monitor `/healthz` for uptime, keep Neon backups (point-in-time restore), and set log retention.
+7. **Check the success criteria** with real test users, using `scripts/check_success.py`:
+   - `search cases.json`: does the right document rank first for at least 80% of real queries?
+   - `latency logs.jsonl`: are text replies under 5 s (p50) and 10 s (p95)? Export the app logs first.
+
+   The script's docstring shows the `cases.json` format.
 
 ## Email
 
@@ -196,3 +238,5 @@ Tests need a local Postgres database named `docvault_test` (`createdb docvault_t
 ```bash
 uv run pytest
 ```
+
+GitHub Actions runs the same tests against Postgres, and builds the Docker image, on every push and pull request.
