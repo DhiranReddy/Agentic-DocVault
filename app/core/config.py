@@ -4,6 +4,7 @@ from dataclasses import dataclass, fields
 
 @dataclass(frozen=True)
 class Settings:
+    log_level: str = "INFO"
     database_url: str = ""
     telegram_bot_token: str = ""
     telegram_webhook_secret: str = ""
@@ -32,4 +33,4 @@ class Settings:
     postmark_from_email: str = ""
 
 
-settings = Settings(**{f.name: os.environ.get(f.name.upper(), "") for f in fields(Settings)})
+settings = Settings(**{f.name: os.environ.get(f.name.upper(), f.default) for f in fields(Settings)})

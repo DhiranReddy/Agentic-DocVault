@@ -16,12 +16,10 @@ from app.integrations import alerts, drive
 from app import database as db
 from app.channels import Chat, Incoming, email, telegram, whatsapp
 from app.core.config import settings
+from app.core.logging import configure_logging, event
 from app.core.security_headers import SecureFastAPI
 
-logging.basicConfig(level=logging.INFO)
-# httpx logs full URLs at INFO, and Telegram API URLs contain the bot token
-logging.getLogger("httpx").setLevel(logging.WARNING)
-logging.getLogger().addHandler(alerts.AdminAlertHandler())
+configure_logging(settings.log_level, alerts.AdminAlertHandler())
 log = logging.getLogger(__name__)
 
 RATE_LIMIT, RATE_WINDOW = 30, 60.0
@@ -70,11 +68,13 @@ async def handle(msg: Incoming, chat: Chat) -> None:
         user_id = await auth.user_for_identity(msg.channel, msg.external_id)
         if user_id is None:
             if _rate_limited((msg.channel, msg.external_id), UNLINKED_LIMIT):
+                event(log, logging.WARNING, "chat_rate_limited", channel=msg.channel)
                 return  # don't answer spam from strangers
             welcome = WELCOME.format(link=await auth.create_link(msg.channel, msg.external_id))
             await chat.send_text(welcome + (" Then send your document again." if msg.file_ref else ""))
             return
         if _rate_limited(user_id):
+            event(log, logging.WARNING, "chat_rate_limited", channel=msg.channel)
             await chat.send_text("Slow down a little, try again in a minute.")
             return
         if msg.file_ref or (msg.text or "").strip().startswith("/"):
@@ -126,10 +126,11 @@ async def handle(msg: Incoming, chat: Chat) -> None:
         await chat.send_text(await agent.run_agent(
             user_id, text, chat, channel=msg.channel, external_id=msg.external_id))
     except drive.DriveAuthError:
+        event(log, logging.WARNING, "drive_reconnect_required", channel=msg.channel)
         link = await auth.create_link(msg.channel, msg.external_id)
         await chat.send_text(f"Your Drive got disconnected, reconnect here: {link}")
     except Exception:
-        log.exception("handling %s update %s failed", msg.channel, msg.update_id)
+        event(log, logging.ERROR, "chat_processing_failed", channel=msg.channel, exc_info=True)
         await chat.send_text("Something went wrong on my side, please try again in a bit.")
 
 
@@ -141,15 +142,27 @@ async def _first_time(msg: Incoming) -> bool:
 
 
 async def _dispatch(msg: Incoming | None, background: BackgroundTasks) -> None:
-    if msg and await _first_time(msg):
-        background.add_task(handle, msg, chat_for(msg.channel, msg.external_id))
+    if msg:
+        if await _first_time(msg):
+            event(log, logging.INFO, "chat_update_received", channel=msg.channel)
+            background.add_task(handle, msg, chat_for(msg.channel, msg.external_id))
+        else:
+            event(log, logging.DEBUG, "duplicate_update_ignored", channel=msg.channel)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    await db.init_pool(settings.database_url)
-    yield
-    await db.pool().close()
+    try:
+        await db.init_pool(settings.database_url)
+    except Exception:
+        event(log, logging.CRITICAL, "database_startup_failed", exc_info=True)
+        raise
+    event(log, logging.INFO, "application_started")
+    try:
+        yield
+    finally:
+        await db.pool().close()
+        event(log, logging.INFO, "application_stopped")
 
 
 app = SecureFastAPI(lifespan=lifespan)
@@ -166,6 +179,7 @@ async def telegram_webhook(request: Request, background: BackgroundTasks,
                            x_telegram_bot_api_secret_token: str | None = Header(None)):
     secret = settings.telegram_webhook_secret
     if not secret or not secrets.compare_digest(x_telegram_bot_api_secret_token or "", secret):
+        event(log, logging.WARNING, "webhook_auth_rejected", channel="telegram")
         return Response(status_code=403)
     await _dispatch(telegram.parse(await request.json()), background)
     return {"ok": True}
@@ -177,6 +191,7 @@ async def whatsapp_verify(mode: str = Query("", alias="hub.mode"), token: str = 
     expected = settings.whatsapp_verify_token
     if mode == "subscribe" and expected and secrets.compare_digest(token, expected):
         return PlainTextResponse(challenge)
+    event(log, logging.WARNING, "webhook_auth_rejected", channel="whatsapp")
     return Response(status_code=403)
 
 
@@ -187,6 +202,7 @@ async def whatsapp_webhook(request: Request, background: BackgroundTasks,
     secret = settings.whatsapp_app_secret
     expected = "sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
     if not secret or not secrets.compare_digest(x_hub_signature_256 or "", expected):
+        event(log, logging.WARNING, "webhook_auth_rejected", channel="whatsapp")
         return Response(status_code=403)
     for msg in whatsapp.parse(await request.json()):
         await _dispatch(msg, background)
@@ -233,7 +249,7 @@ async def handle_email(user_id: int, payload: dict) -> None:
                 continue
             await saving.save_incoming_file(user_id, msg, chat)
     except Exception:
-        log.exception("email for user %s failed", user_id)
+        event(log, logging.ERROR, "inbound_email_processing_failed", channel="email", exc_info=True)
         await reply_to.send_text("Something went wrong saving your email's attachments, please try again.")
 
 
@@ -241,6 +257,7 @@ async def handle_email(user_id: int, payload: dict) -> None:
 async def email_webhook(request: Request, background: BackgroundTasks, authorization: str | None = Header(None)):
     """Postmark inbound webhook. Set its URL as https://postmark:<POSTMARK_WEBHOOK_SECRET>@<host>/webhooks/email"""
     if not _basic_auth_ok(authorization):
+        event(log, logging.WARNING, "webhook_auth_rejected", channel="email")
         return Response(status_code=403)
     payload = await request.json()
     user_id = await db.pool().fetchval(

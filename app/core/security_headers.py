@@ -2,6 +2,8 @@ from fastapi import FastAPI
 from starlette.datastructures import MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from app.core.logging import RequestLoggingMiddleware
+
 
 class SecurityHeadersMiddleware:
     def __init__(self, app: ASGIApp) -> None:
@@ -32,4 +34,4 @@ class SecurityHeadersMiddleware:
 class SecureFastAPI(FastAPI):
     def build_middleware_stack(self) -> ASGIApp:
         # Wrap Starlette's error middleware too, so unhandled 500 responses have headers.
-        return SecurityHeadersMiddleware(super().build_middleware_stack())
+        return RequestLoggingMiddleware(SecurityHeadersMiddleware(super().build_middleware_stack()))

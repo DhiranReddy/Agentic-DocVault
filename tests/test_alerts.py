@@ -6,6 +6,7 @@ import logging
 import respx
 
 from app.integrations import alerts
+from app.core.logging import event
 
 
 @respx.mock
@@ -20,17 +21,27 @@ async def test_error_sent_to_admin_once_per_minute_without_token(monkeypatch):
         try:
             raise RuntimeError("boom at https://api.telegram.org/botTT/getFile")
         except RuntimeError:
-            log.exception("saving failed")
-        log.error("second error, same minute")
+            event(log, logging.ERROR, "saving_failed", exc_info=True)
+        event(log, logging.ERROR, "second_error")
         await asyncio.sleep(0.05)
     finally:
         log.removeHandler(handler)
     assert route.call_count == 1
     body = json.loads(route.calls[0].request.content)
     assert body["chat_id"] == "777"
-    assert "saving failed" in body["text"] and "RuntimeError" in body["text"]
-    assert "botTT" not in body["text"]
+    assert "saving_failed" in body["text"] and "RuntimeError" in body["text"]
+    assert "botTT" not in body["text"] and "boom at" not in body["text"]
 
 
 def test_warnings_ignored():
     assert alerts.AdminAlertHandler().level == logging.ERROR
+
+
+@respx.mock
+async def test_alert_delivery_failure_is_logged_without_another_alert(monkeypatch):
+    observed = []
+    monkeypatch.setattr(alerts, "event", lambda *args, **kwargs: observed.append((args, kwargs)))
+    respx.post("https://api.telegram.org/botTT/sendMessage").respond(status_code=500)
+    await alerts.AdminAlertHandler()._send("safe event")
+    assert observed[0][0][2] == "admin_alert_failed"
+    assert observed[0][1]["alert"] is False
