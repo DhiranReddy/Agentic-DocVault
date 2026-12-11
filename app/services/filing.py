@@ -1,13 +1,10 @@
-"""AI-assisted folder selection and safe, chat-scoped fallback."""
+"""AI-assisted folder selection. If it fails, the file is saved in the DocVault root."""
 import json
 import logging
 import re
-from dataclasses import asdict
 
-from app.channels import Chat, Incoming
-from app.channels.email import EmailChat
+from app.channels import Incoming
 from app.core.logging import event
-from app.database import pool
 from app.integrations import drive, llm
 from app.services import docs, extract
 
@@ -73,83 +70,3 @@ async def choose_location(user_id: int, msg: Incoming, meta: extract.DocMeta, co
     except Exception as exc:
         event(log, logging.WARNING, "filing_location_unavailable", channel=msg.channel, exc_info=True)
         raise FolderSelectionError("The AI could not choose a folder.") from exc
-
-
-async def request_folder(user_id: int, msg: Incoming, chat: Chat) -> None:
-    if isinstance(chat, EmailChat):
-        event(log, logging.INFO, "filing_requires_chat", channel="email")
-        await chat.send_text("I couldn't choose a folder for that email attachment. "
-                             "Please send the file in this chat so I can ask where to save it.")
-        return
-    await pool().execute(
-        "delete from pending_filings where user_id=$1 and channel=$2 and external_id=$3 and expires_at <= now()",
-        user_id, msg.channel, msg.external_id)
-    payload = asdict(msg)
-    if msg.file_name:
-        payload["file_name"] = extract.mask_ids(msg.file_name)
-    if msg.caption:
-        payload["caption"] = extract.mask_ids(msg.caption)
-    inserted = await pool().fetchval(
-        """insert into pending_filings(user_id, channel, external_id, message, state)
-           values($1,$2,$3,$4::jsonb,'preparing') on conflict do nothing returning id""",
-        user_id, msg.channel, msg.external_id, json.dumps(payload))
-    if inserted is None:
-        event(log, logging.WARNING, "filing_already_pending", channel=msg.channel)
-        await chat.send_text("A file is already waiting for a folder. Reply with its folder or /cancel first.")
-        return
-    try:
-        await chat.send_text("I couldn't choose a folder, so I haven't saved the file. "
-                             "Reply with only a folder path such as Taxes/2026, . for the DocVault root, "
-                             "or /cancel. This request expires in 15 minutes.")
-        ready = await pool().fetchval(
-            "update pending_filings set state='ready' where id=$1 and state='preparing' "
-            "and expires_at > now() returning id", inserted)
-        if ready is None:
-            raise RuntimeError("The folder request expired before it could be activated")
-        event(log, logging.INFO, "filing_folder_requested", channel=msg.channel)
-    except Exception:
-        await pool().execute("delete from pending_filings where id=$1 and state='preparing'", inserted)
-        raise
-
-
-async def pending_reply(user_id: int, msg: Incoming, chat: Chat) -> bool:
-    row = await pool().fetchrow(
-        "select id, state, expires_at > now() as valid from pending_filings "
-        "where user_id=$1 and channel=$2 and external_id=$3", user_id, msg.channel, msg.external_id)
-    if not row:
-        return False
-    if not row["valid"]:
-        event(log, logging.WARNING, "filing_request_expired", channel=msg.channel)
-        await pool().execute("delete from pending_filings where id=$1 and expires_at <= now()", row["id"])
-        await chat.send_text("That folder request expired. Please send the file again.")
-        return True
-    if row["state"] != "ready":
-        await chat.send_text("Your folder request is still being prepared. Please wait.")
-        return True
-    text = (msg.text or "").strip()
-    if text.lower() == "/cancel":
-        deleted = await pool().fetchval(
-            "delete from pending_filings where id=$1 and state='ready' returning id", row["id"])
-        if deleted:
-            event(log, logging.INFO, "filing_request_cancelled", channel=msg.channel)
-        await chat.send_text("Cancelled. The file was not saved." if deleted else
-                             "That folder request is no longer available.")
-        return True
-    if not text or text.startswith("/") or text.lower().strip(".!") in {"yes", "no", "y", "n"}:
-        prefix = "The new file was not saved. " if msg.file_ref else ""
-        await chat.send_text(prefix + "Please reply with a folder path, . for the DocVault root, or /cancel.")
-        return True
-    try:
-        location = validate_location(text)
-    except FolderSelectionError as exc:
-        await chat.send_text(str(exc))
-        return True
-    claimed = await pool().fetchrow(
-        "delete from pending_filings where id=$1 and state='ready' and expires_at > now() returning message",
-        row["id"])
-    if not claimed:
-        await chat.send_text("That folder request is no longer available. Please send the file again.")
-        return True
-    from app.services import saving
-    await saving.save_incoming_file(user_id, Incoming(**json.loads(claimed["message"])), chat, location=location)
-    return True

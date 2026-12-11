@@ -13,7 +13,7 @@ from fastapi import BackgroundTasks, FastAPI, Header, Query, Request, Response
 from fastapi.responses import PlainTextResponse
 
 from app import pages
-from app.services import agent, auth, delivery, filing, importer, jobs, reminders, saving
+from app.services import agent, auth, delivery, importer, jobs, reminders, saving
 from app.integrations import alerts, drive
 from app import database as db
 from app.channels import Chat, Incoming, email, telegram, whatsapp
@@ -94,8 +94,6 @@ async def _handle(msg: Incoming, chat: Chat) -> None:
             if pending_reply:
                 await chat.send_text(pending_reply)
                 return
-        if await filing.pending_reply(user_id, msg, chat):
-            return
         if msg.file_ref:
             if (msg.file_size or 0) > saving.MAX_FILE_BYTES:
                 await chat.send_text(saving.TOO_BIG)

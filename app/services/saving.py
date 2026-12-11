@@ -33,12 +33,12 @@ async def save_incoming_file(user_id: int, msg: Incoming, chat: Chat, location: 
             await chat.send_text(f"Already saved as {existing.title}")
             return
         meta, content = await extract.describe(data, mime, filename, msg.caption)
+        unfiled = False
         if location is None:
             try:
                 location = await filing.choose_location(user_id, msg, meta, content)
-            except filing.FolderSelectionError:
-                await filing.request_folder(user_id, msg, chat)
-                return
+            except filing.FolderSelectionError:  # never hold a file back over a folder name
+                location, unfiled = "", True
         name = extract.drive_name(meta, ext, date.today())
         if location:
             file_id, saved_location, folder_id = await drive.upload_to_location(
@@ -63,7 +63,8 @@ async def save_incoming_file(user_id: int, msg: Incoming, chat: Chat, location: 
             return
         folder = f"DocVault/{saved_location}" if saved_location else "DocVault"
         event(log, logging.INFO, "document_saved", channel=msg.channel)
-        await chat.send_text(f"Saved: {row.title}\nFolder: {folder}")
+        hint = f'\nI couldn\'t pick a folder. Say "move {row.title} to Taxes/2026" to file it.' if unfiled else ""
+        await chat.send_text(f"Saved: {row.title}\nFolder: {folder}{hint}")
     except drive.DriveAuthError:
         link = await auth.create_link(msg.channel, msg.external_id)
         await chat.send_text(f"Your Drive got disconnected, reconnect here: {link}")

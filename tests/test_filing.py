@@ -84,59 +84,27 @@ async def test_ai_selected_folder_is_used_for_saving(db, user, monkeypatch):
     assert chat.texts[-1].endswith("Folder: DocVault/Careers/Recruiters")
 
 
-async def test_ai_failure_asks_for_folder_then_saves_only_after_reply(db, user, monkeypatch):
+@pytest.mark.parametrize("ai", [RuntimeError("model unavailable"), {"location": None}])
+async def test_ai_folder_failure_still_saves_to_docvault_root(db, user, monkeypatch, ai):
     async def describe(*args):
         return extract.DocMeta("Resume", "other", None, "", "", ""), ""
 
-    async def fail(prompt):
-        raise RuntimeError("model unavailable")
+    async def choose(prompt):
+        if isinstance(ai, Exception):
+            raise ai
+        return ai
 
     uploads = []
-    async def upload(user_id, folder, name, data, mime):
-        uploads.append((folder, data))
-        return "drive-id", folder, "folder-id"
+    async def upload(user_id, name, data, mime):
+        uploads.append(data)
+        return "drive-id"
 
     monkeypatch.setattr(extract, "describe", describe)
-    monkeypatch.setattr(llm, "json_call", fail)
-    monkeypatch.setattr(drive, "upload_to_location", upload)
+    monkeypatch.setattr(llm, "json_call", choose)
+    monkeypatch.setattr(drive, "upload", upload)
     chat = FakeChat({"F": b"resume bytes"})
     await main.handle(Incoming("telegram", "42", "1", file_ref="F", file_name="resume.pdf",
                                mime="application/pdf"), chat)
-    assert not uploads
-    assert "haven't saved" in chat.texts[-1]
-    assert await db.fetchval("select count(*) from documents") == 0
-    await main.handle(Incoming("telegram", "42", "2", text="../unsafe"), chat)
-    assert not uploads
-    await main.handle(Incoming("telegram", "42", "3", text="Career/Onboarding"), chat)
-    assert uploads == [("Career/Onboarding", b"resume bytes")]
-    assert await db.fetchval("select count(*) from pending_filings") == 0
-    assert chat.texts[-1].endswith("Folder: DocVault/Career/Onboarding")
-
-
-async def test_pending_folder_request_is_bound_to_chat_and_can_be_cancelled(db, user, monkeypatch):
-    async def describe(*args):
-        return extract.DocMeta("Resume", "other", None, "", "", ""), ""
-
-    async def fail(prompt):
-        return {"location": None}
-
-    monkeypatch.setattr(extract, "describe", describe)
-    monkeypatch.setattr(llm, "json_call", fail)
-    chat = FakeChat({"F": b"resume bytes"})
-    msg = Incoming("telegram", "42", "1", file_ref="F", file_name="resume.pdf", mime="application/pdf")
-    await saving.save_incoming_file(user, msg, chat)
-    assert not await filing.pending_reply(user, Incoming("telegram", "43", "2", text="Private"), chat)
-    assert await filing.pending_reply(user, Incoming("telegram", "42", "3", text="/cancel"), chat)
-    assert "not saved" in chat.texts[-1]
-    assert await db.fetchval("select count(*) from pending_filings") == 0
-
-
-async def test_failed_folder_prompt_does_not_leave_actionable_request(db, user):
-    class BrokenChat(FakeChat):
-        async def send_text(self, text):
-            raise RuntimeError("chat unavailable")
-
-    msg = Incoming("telegram", "42", "1", file_ref="F", file_name="resume.pdf")
-    with pytest.raises(RuntimeError, match="chat unavailable"):
-        await filing.request_folder(user, msg, BrokenChat())
-    assert await db.fetchval("select count(*) from pending_filings") == 0
+    assert uploads == [b"resume bytes"]
+    assert await db.fetchval("select location from documents where user_id=$1", user) == ""
+    assert "Folder: DocVault" in chat.texts[-1] and "move Resume to" in chat.texts[-1]
