@@ -76,13 +76,13 @@ section{scroll-margin-top:84px}
 .how{display:grid;grid-template-columns:220px 1fr;gap:20px;padding-top:clamp(64px,10vw,120px)}
 .h2{font-size:clamp(26px,3.4vw,34px);font-weight:400;letter-spacing:-.02em}
 .how input{position:absolute;opacity:0;pointer-events:none}
-.tabs{display:flex;gap:8px 24px;margin:22px 0 20px;overflow-x:auto;scrollbar-width:none;-webkit-overflow-scrolling:touch}
-.tabs::-webkit-scrollbar{display:none}
-.tabs label{flex:none;cursor:pointer;font-size:14px;color:var(--muted);padding:6px 0}
-.tabs label::before{content:"•";color:transparent;margin-right:6px}
+.tabs{display:flex;flex-wrap:wrap;gap:8px;margin:22px 0 20px}
+.tabs label{cursor:pointer;font-size:14px;color:var(--muted);padding:8px 16px;border:1px solid var(--line);border-radius:999px;
+  transition:background .15s ease,color .15s ease}
+.tabs label:hover{color:var(--ink);border-color:#d8d8dc}
 .panel{display:none;grid-template-columns:40px minmax(200px,260px) 1fr;gap:12px;align-items:stretch}
 .num{font-size:14px;padding-top:8px}
-.shot{min-height:240px;border-radius:18px;background:var(--soft);padding:16px;display:flex;flex-direction:column;justify-content:flex-end;gap:7px;font-size:12.5px;line-height:1.35}
+.shot{min-height:220px;border-radius:18px;background:var(--soft);padding:18px 16px;display:flex;flex-direction:column;justify-content:center;gap:7px;font-size:12.5px;line-height:1.35}
 .text{border:1px solid var(--line);border-radius:18px;padding:clamp(20px,3vw,28px)}
 .text h3{font-weight:400;font-size:21px;margin-bottom:10px}
 .text p{color:var(--muted);font-size:15px;max-width:460px}
@@ -91,8 +91,7 @@ section{scroll-margin-top:84px}
 .bar span::before{content:"";position:absolute;inset:0 auto 0 0;width:var(--w);background:var(--ink)}
 .bar b{color:var(--ink);font-weight:500}
 #t1:checked~.panels .p1,#t2:checked~.panels .p2,#t3:checked~.panels .p3,#t4:checked~.panels .p4,#t5:checked~.panels .p5{display:grid}
-#t1:checked~.tabs [for=t1],#t2:checked~.tabs [for=t2],#t3:checked~.tabs [for=t3],#t4:checked~.tabs [for=t4],#t5:checked~.tabs [for=t5]{color:var(--ink);font-weight:500}
-#t1:checked~.tabs [for=t1]::before,#t2:checked~.tabs [for=t2]::before,#t3:checked~.tabs [for=t3]::before,#t4:checked~.tabs [for=t4]::before,#t5:checked~.tabs [for=t5]::before{color:var(--orange)}
+#t1:checked~.tabs [for=t1],#t2:checked~.tabs [for=t2],#t3:checked~.tabs [for=t3],#t4:checked~.tabs [for=t4],#t5:checked~.tabs [for=t5]{color:#fff;background:var(--ink);border-color:var(--ink)}
 #t1:focus-visible~.tabs [for=t1],#t2:focus-visible~.tabs [for=t2],#t3:focus-visible~.tabs [for=t3],#t4:focus-visible~.tabs [for=t4],#t5:focus-visible~.tabs [for=t5]{outline:2px solid var(--orange);outline-offset:3px;border-radius:4px}
 
 /* home: your drive */
@@ -105,8 +104,10 @@ section{scroll-margin-top:84px}
 .tree{padding:20px 18px;font-size:14.5px;line-height:2.05;color:#3a3d42;overflow-wrap:anywhere}
 .tree span{color:var(--muted)}.tree .hl{color:var(--orange)}
 .tree div{padding-left:22px}
+.tree svg{display:inline-block;vertical-align:-3px;margin-right:8px}
 .checks{list-style:none;padding:18px;display:flex;flex-direction:column;gap:12px;font-size:14.5px;color:#3a3d42}
 .checks li{display:flex;gap:10px}
+.checks code{background:#fff}
 .checks li::before{content:"";flex:none;width:8px;height:8px;border-radius:50%;background:var(--orange);margin-top:8px}
 .cta-card{background:var(--orange);color:#fff;border-radius:20px;padding:26px;display:flex;flex-direction:column;justify-content:space-between;
   gap:40px;min-height:280px;text-decoration:none;transition:transform .15s ease}
@@ -161,13 +162,22 @@ code{font-family:var(--mono);font-size:.88em;background:var(--soft);padding:2px 
   .top .actions .ghost{display:none}
   .panel{grid-template-columns:1fr}
   .num{display:none}
-  .shot{min-height:150px}
+  .shot{min-height:0}
+  .tabs label{font-size:13.5px;padding:7px 13px}
   .bar{grid-column:1}
   .cards{grid-template-columns:1fr}
-  .phone{transform:none}
+  .phone{transform:none;width:min(272px,76vw);aspect-ratio:300/560;border-radius:40px;padding:9px}
+  .screen{border-radius:32px;font-size:12px}
+  .msgs .opt{display:none}
+  .chathead{padding-top:26px}
+  .stage{padding:8px 0 0}
+  .hero .wrap{gap:28px}
+  .ctas .btn{flex:1 1 0;padding:0 14px}
+  .top .btn.small{height:34px;padding:0 12px;font-size:11px}
+  h1{margin:18px 0 16px}
   .center{min-height:calc(100vh - 64px)}
 }
-@media (max-width:380px){.btn{padding:0 16px}.ctas .btn{flex:1}}
+@media (max-width:380px){.ctas{flex-direction:column}.ctas .btn{flex:none;width:100%}.facts{font-size:13px}}
 @media (prefers-reduced-motion:reduce){*{transition:none!important;scroll-behavior:auto!important}}
 """
 
@@ -176,12 +186,18 @@ _MARK = ('<span class="mark"><svg width="15" height="15" viewBox="0 0 14 14" ari
          '<path d="M4.5 5h5M4.5 8h5" stroke="#fff" stroke-width="1.6" stroke-linecap="round"/></svg></span>')
 
 
+_FOLDER = ('<svg width="16" height="14" viewBox="0 0 16 14" aria-hidden="true"><path d="M1 3a2 2 0 0 1 2-2h3l2 2h5a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2H3'
+           'a2 2 0 0 1-2-2z" fill="#ffd9cb"/></svg>')
+_FILE = ('<svg width="16" height="14" viewBox="0 0 16 14" aria-hidden="true"><path d="M4 .5h5l3.5 3.5v8a1.5 1.5 0 0 1-1.5 1.5H4A1.5 1.5 0 0 1 2.5 12V2'
+         'A1.5 1.5 0 0 1 4 .5z" fill="#fff" stroke="#c9cad0"/></svg>')
+
+
 def _bot_url() -> str:
     return f"https://t.me/{escape(settings.telegram_bot_username)}" if settings.telegram_bot_username else ""
 
 
-def _operator() -> str:
-    return escape(settings.operator_name or "The operator of this DocVault service")
+def _runs() -> str:
+    return f"{escape(settings.operator_name)} runs this DocVault service. " if settings.operator_name else ""
 
 
 def _contact() -> str:
@@ -304,8 +320,8 @@ async def home():
       <div class="me">when is it due and how much?</div>
       <div class="bot">Due <b>20 Dec 2026</b>, amount <b>₹1,240</b>. Here's the bill.</div>
       <div class="bot">{_PDF.format("Electricity Bill.pdf", "from your Drive")}</div>
-      <div class="me">send my passport too</div>
-      <div class="bot">{_PDF.format("Passport.pdf", "0.9 s")}</div>
+      <div class="me opt">send my passport too</div>
+      <div class="bot opt">{_PDF.format("Passport.pdf", "0.9 s")}</div>
       <div class="bot">Reminder: your <b>Car Insurance</b> expires in 7 days.</div>
     </div>
   </div></div></div>
@@ -327,8 +343,8 @@ async def home():
   <p>DocVault only sees what you send it. Files live in your Google Drive, not on our servers, and one command deletes everything we keep.</p>
   <div class="cards">
     <div class="box"><div class="title">Filed for you</div><div class="tree">
-      📁 DocVault<div>📁 Bills <span>/ Electricity</span><br>📁 IDs<br>📁 Travel <span>/ 2026</span><br>
-      📄 <span class="hl">2026-11 Electricity Bill - TSSPDCL.pdf</span><br>📄 Passport.pdf</div></div></div>
+      {_FOLDER}DocVault<div>{_FOLDER}Bills <span>/ Electricity</span><br>{_FOLDER}IDs<br>{_FOLDER}Travel <span>/ 2026</span><br>
+      {_FILE}<span class="hl">2026-11 Electricity Bill - TSSPDCL.pdf</span><br>{_FILE}Passport.pdf</div></div></div>
     <div class="box"><div class="title">Private by design</div><ul class="checks">
       <li>Opens only the files it saved, never the rest of your Drive</li>
       <li>Aadhaar, PAN and card numbers masked to the last 4 digits</li>
@@ -356,7 +372,7 @@ async def privacy():
         providers.append("<li><strong>Postmark</strong>: receives documents you forward by email and sends "
                          "emails you approve.</li>")
     return _page("DocVault privacy policy", f"""<h1>Privacy policy</h1>
-<p>{_operator()} runs this DocVault service. This page explains what it stores and why.</p>
+<p>{_runs()}This page explains what DocVault stores and why.</p>
 <h2>What we store</h2>
 <ul>
 <li>Your Google account ID and email address, and an encrypted token that lets DocVault use Google Drive
@@ -393,7 +409,7 @@ at <a href="https://myaccount.google.com/permissions">myaccount.google.com/permi
 @router.get("/terms", include_in_schema=False)
 async def terms():
     return _page("DocVault terms of service", f"""<h1>Terms of service</h1>
-<p>By using DocVault you agree to these terms. {_operator()} provides the service.</p>
+<p>By using DocVault you agree to these terms. {_runs()}</p>
 <ul>
 <li>DocVault stores your files in your own Google Drive. You remain responsible for your Google account and its
 storage, and for keeping your own copies of important documents.</li>
