@@ -16,6 +16,7 @@ from app.integrations import alerts, drive
 from app import database as db
 from app.channels import Chat, Incoming, email, telegram, whatsapp
 from app.core.config import settings
+from app.core.security_headers import SecureFastAPI
 
 logging.basicConfig(level=logging.INFO)
 # httpx logs full URLs at INFO, and Telegram API URLs contain the bot token
@@ -151,7 +152,7 @@ async def lifespan(app: FastAPI):
     await db.pool().close()
 
 
-app = FastAPI(lifespan=lifespan)
+app = SecureFastAPI(lifespan=lifespan)
 app.include_router(auth.router)
 
 

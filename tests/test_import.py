@@ -55,8 +55,13 @@ async def test_picker_page_for_owner_only(user, client, db):
         httpx.Response(200, json={"access_token": "AT-owner", "scope": SCOPE, "id_token": _id_token("owner")}),
         httpx.Response(200, json={"access_token": "AT-other", "scope": SCOPE, "id_token": _id_token("someone")})])
     t = parse_qs(urlparse(await _import_link()).query)["t"][0]
-    page = (await client.get("/auth/google/callback", params={"code": "c", "state": t})).text
+    response = await client.get("/auth/google/callback", params={"code": "c", "state": t})
+    page = response.text
     assert "AT-owner" in page and "gkey" in page and "123456" in page and "google.picker" in page
+    assert 'src="https://apis.google.com/js/api.js"' in page
+    policy = response.headers["content-security-policy"]
+    assert "script-src" not in policy and "default-src" not in policy
+    assert response.headers["referrer-policy"] == "strict-origin-when-cross-origin"
     code = re.search(r'const CODE = "([A-Za-z0-9_-]+)"', page).group(1)
     assert await auth.redeem_link_code(code) is None  # an import code can't link a chat
     # a leaked import link opened by someone else's Google account gets nothing

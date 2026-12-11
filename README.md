@@ -133,6 +133,13 @@ Government ID and card numbers (Aadhaar, PAN, passport, 16-digit cards) are mask
 
 The `Dockerfile` works on Render, Fly and Railway. They all set `$PORT`.
 
+The app adds security headers to HTTP responses, including HSTS for HTTPS requests.
+The Dockerfile currently trusts forwarded headers from any proxy. Restrict backend access
+to a trusted ingress that overwrites these headers, or configure Uvicorn to trust only
+your proxy addresses. The Content Security Policy limits framing, base URLs, and plugins
+but does not restrict scripts, so Google Picker and the API documentation continue to
+work; it is not a full script-level XSS defense.
+
 1. Create a web service from this repo with the Dockerfile, and add every variable from `.env`.
 2. Set `PUBLIC_BASE_URL` to the service URL. Update the Google redirect URI and the API-key referrer, then run the `setWebhook` command again.
 3. Call the daily job once a day. On Render, add a Cron Job (`0 3 * * *`); anywhere else, use GitHub Actions or cron-job.org:
