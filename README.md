@@ -1,26 +1,45 @@
-# DocVault
+<h1 align="center">📁 DocVault</h1>
 
-[![CI](https://github.com/DhiranReddy/Agentic-DocVault/actions/workflows/ci.yml/badge.svg)](https://github.com/DhiranReddy/Agentic-DocVault/actions/workflows/ci.yml)
+<p align="center">
+  <b>A chat bot that files the documents you forward it in your own Google Drive, and sends them back when you ask in plain words ("electricity bill", "my passport").</b>
+</p>
 
-A chat bot that files the documents you forward it in **your own Google Drive**, and sends them back when you
-ask in plain words ("electricity bill", "my passport").
+<p align="center">
+  <a href="#local-setup"><b>Run it locally</b></a> ·
+  <a href="#usage">Usage</a> ·
+  <a href="#architecture">Architecture</a> ·
+  <a href="#deployment">Deployment</a> ·
+  <a href="#security-and-privacy">Security and privacy</a>
+</p>
 
-## Contents
+<p align="center">
+  <a href="https://github.com/DhiranReddy/Agentic-DocVault/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/DhiranReddy/Agentic-DocVault/actions/workflows/ci.yml/badge.svg"></a>
+  <img alt="Python" src="https://img.shields.io/badge/Python-3.13-3776AB?logo=python&logoColor=white">
+  <img alt="FastAPI" src="https://img.shields.io/badge/FastAPI-009688?logo=fastapi&logoColor=white">
+  <img alt="PostgreSQL" src="https://img.shields.io/badge/PostgreSQL-4169E1?logo=postgresql&logoColor=white">
+  <img alt="Telegram" src="https://img.shields.io/badge/Telegram-bot-26A5E4?logo=telegram&logoColor=white">
+  <img alt="Google Drive" src="https://img.shields.io/badge/Google_Drive-API-4285F4?logo=googledrive&logoColor=white">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-177-0a5c36">
+</p>
 
-1. [Overview](#overview)
-2. [Architecture](#architecture)
-3. [Project structure](#project-structure)
-4. [Prerequisites](#prerequisites)
-5. [Local setup](#local-setup)
-6. [Configuration](#configuration)
-7. [Usage](#usage)
-8. [Testing](#testing)
-9. [Deployment](#deployment)
-10. [Operations](#operations)
-11. [Security and privacy](#security-and-privacy)
-12. [Launch checklist](#launch-checklist)
-13. [Troubleshooting](#troubleshooting)
-14. [Further reading](#further-reading)
+<p align="center">
+  <img src="docs/media/website.gif" width="900" alt="The DocVault website">
+  <br><sub>The DocVault website, running locally.</sub>
+</p>
+
+---
+
+## What DocVault is
+
+Nobody installs anything. People message the bot on Telegram, connect their Google Drive once, and from then on every document they forward is named, filed in a folder in **their own Drive** and indexed for search. Asking for it later, in plain words, brings the file back.
+
+> Designed and built by **Dhiran Reddy**, with contributions from **ReddyUgesh-Fullstack**.
+
+## Product tour
+
+<img src="docs/media/how-it-works.gif" width="900" alt="The website's how-it-works section: save, find, ask, share and reminders">
+
+The website walks through what the bot does: save a document, find it later, ask what it says, share it safely, and get reminders before something expires or falls due. These are the site's illustrations of each feature, not recordings of real chats.
 
 ---
 
