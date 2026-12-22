@@ -82,7 +82,7 @@ async def test_fetch_sends_matching_doc(users, fake_drive, monkeypatch):
 
 async def test_tool_results_never_contain_content_text(users, fake_drive, monkeypatch):
     a, _ = users
-    d = await _doc(a, "Electricity Bill", "x")
+    await _doc(a, "Electricity Bill", "x")
     fake = _llm(monkeypatch, [[("search_docs", {"query": "bill"}), ("list_recent", {})], "ok"])
     await agent.run_agent(a, "bill", FakeChat())
     results = _tool_results(fake)
@@ -299,7 +299,7 @@ async def test_bundle_loses_deleted_docs_and_is_private(users, fake_drive, monke
 async def test_move_doc_updates_drive_and_database(users, fake_drive, monkeypatch):
     a, _ = users
     d = await _doc(a, "Passport", "p")
-    fake = _llm(monkeypatch, [[("move_doc", {"doc_id": d.id, "location": "Identity/2026"})], "Moved."])
+    _llm(monkeypatch, [[("move_doc", {"doc_id": d.id, "location": "Identity/2026"})], "Moved."])
     assert await agent.run_agent(a, "move passport to Identity/2026", FakeChat()) == "Moved."
     moved = await docs.get_doc(a, d.id)
     assert moved.location == "Identity/2026"

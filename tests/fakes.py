@@ -1,3 +1,8 @@
+import copy
+import json
+from types import SimpleNamespace
+
+
 class FakeChat:
     """Records what the bot sends; serves canned file bytes."""
 
@@ -14,10 +19,6 @@ class FakeChat:
     async def download(self, file_ref):
         return self.files[file_ref]
 
-
-import copy
-import json
-from types import SimpleNamespace
 
 
 class FakeLLM:

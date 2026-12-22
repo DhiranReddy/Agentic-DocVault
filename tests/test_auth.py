@@ -14,7 +14,8 @@ TOKEN_URL = "https://oauth2.googleapis.com/token"
 
 
 def _id_token(sub, email):
-    enc = lambda d: base64.urlsafe_b64encode(json.dumps(d).encode()).rstrip(b"=").decode()
+    def enc(d):
+        return base64.urlsafe_b64encode(json.dumps(d).encode()).rstrip(b"=").decode()
     return f"{enc({'alg': 'none'})}.{enc({'sub': sub, 'email': email})}.sig"
 
 

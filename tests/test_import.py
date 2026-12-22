@@ -19,7 +19,8 @@ SCOPE = "openid email https://www.googleapis.com/auth/drive.file"
 
 
 def _id_token(sub):
-    enc = lambda d: base64.urlsafe_b64encode(json.dumps(d).encode()).rstrip(b"=").decode()
+    def enc(d):
+        return base64.urlsafe_b64encode(json.dumps(d).encode()).rstrip(b"=").decode()
     return f"{enc({'alg': 'none'})}.{enc({'sub': sub})}.sig"
 
 
