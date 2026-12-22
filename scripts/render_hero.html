@@ -1,0 +1,63 @@
+<!doctype html><html><head><meta charset="utf-8">
+<!-- Source of app/static/hero.webp. Open this file in Chrome, right-click the picture, "Save image as" (a
+     transparent 1400px PNG), then crop and convert it:
+     python -c "from PIL import Image; im=Image.open('hero.png'); im=im.crop(im.getbbox()); im.thumbnail((1100,1100)); im.save('app/static/hero.webp', quality=86, method=6)" -->
+<style>body{margin:0;background:linear-gradient(160deg,#fff,#c9f4df)}canvas{width:560px;height:560px;display:block}</style>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"}}</script>
+</head><body>
+<script type="module">
+import * as THREE from "three";
+import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
+const S = 1400;
+const renderer = new THREE.WebGLRenderer({antialias:true, alpha:true, preserveDrawingBuffer:true});
+renderer.setPixelRatio(1); renderer.setSize(S, S, false);
+renderer.toneMapping = THREE.ACESFilmicToneMapping; renderer.toneMappingExposure = 0.92;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+document.body.appendChild(renderer.domElement);
+const scene = new THREE.Scene();
+const pmrem = new THREE.PMREMGenerator(renderer);
+scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.03).texture;
+
+const camera = new THREE.PerspectiveCamera(30, 1, 0.1, 100);
+camera.position.set(0, 0, 15.5);
+
+const deep = new THREE.MeshPhysicalMaterial({color:0x0a7039, emissive:0x02200f, metalness:0.05, roughness:0.12, clearcoat:1, clearcoatRoughness:0.05, envMapIntensity:1.1});
+const dark = new THREE.MeshPhysicalMaterial({color:0x024a22, emissive:0x011a0b, metalness:0.05, roughness:0.16, clearcoat:1, clearcoatRoughness:0.08});
+const pale = new THREE.MeshPhysicalMaterial({color:0x8fd9b2, metalness:0.1, roughness:0.06, clearcoat:1, clearcoatRoughness:0.03, envMapIntensity:1.0});
+const glow = new THREE.MeshPhysicalMaterial({color:0x1fdc7c, emissive:0x10c060, emissiveIntensity:0.7, roughness:0.15, clearcoat:1});
+
+// a blade: a long slab, wider at the tip, with a slanted end like a page corner
+function blade(len, wInner, wOuter, thick) {
+  const s = new THREE.Shape();
+  s.moveTo(0, -wInner/2); s.lineTo(len, -wOuter/2); s.lineTo(len, wOuter/2 - 0.12); s.lineTo(len - 0.12, wOuter/2); s.lineTo(0, wInner/2); s.closePath();
+  const g = new THREE.ExtrudeGeometry(s, {depth:thick, bevelEnabled:true, bevelThickness:0.03, bevelSize:0.03, bevelSegments:3});
+  g.translate(0, 0, -thick/2);
+  return g;
+}
+const group = new THREE.Group();
+const N = 12, inner = 0.82;
+for (let i = 0; i < N; i++) {
+  const long = i % 2 === 0;
+  const g = blade(long ? 2.7 : 2.25, 0.5, long ? 1.45 : 1.2, long ? 0.5 : 0.44);
+  const mat = [deep, dark, pale, deep, dark, glow, deep, pale, dark, deep, glow, dark][i];
+  const m = new THREE.Mesh(g, mat);
+  const holder = new THREE.Group();
+  m.position.x = inner;
+  m.rotation.x = 1.12;        // twist each slab so a face and its side both show
+  holder.add(m);
+  holder.rotation.z = (i / N) * Math.PI * 2;
+  group.add(holder);
+}
+const ring = new THREE.Mesh(new THREE.TorusGeometry(0.74, 0.2, 48, 128), dark);
+group.add(ring);
+const ringGlow = new THREE.Mesh(new THREE.TorusGeometry(0.72, 0.05, 24, 128), glow);
+ringGlow.position.z = 0.15; group.add(ringGlow);
+group.rotation.set(-0.42, 0.55, 0.18);
+scene.add(group);
+
+const key = new THREE.DirectionalLight(0xffffff, 2.2); key.position.set(-4, 6, 8); scene.add(key);
+const rim = new THREE.DirectionalLight(0xbfffe0, 1.4); rim.position.set(6, -3, 4); scene.add(rim);
+const core = new THREE.PointLight(0x2cff95, 18, 6); core.position.set(0.2, -0.6, 1.4); scene.add(core);
+
+renderer.render(scene, camera);
+</script></body></html>
