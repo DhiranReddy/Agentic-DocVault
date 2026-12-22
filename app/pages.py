@@ -63,6 +63,7 @@ h1{font-weight:500;font-size:clamp(40px,4.4vw,76px);line-height:1.08;letter-spac
 .hero .btn.primary{height:clamp(52px,4vw,62px);padding:0 clamp(26px,2.2vw,36px);border-radius:8px;font-size:clamp(16px,1.25vw,20px);gap:18px}
 .object{position:absolute;right:clamp(0px,3vw,60px);top:50%;width:min(46%,680px);height:auto;transform:translateY(-50%);
   filter:drop-shadow(0 40px 50px rgba(6,74,43,.22))}
+.object img{width:100%;height:auto}
 
 /* home: sections below the frame */
 .card{margin-top:var(--gap);border-radius:var(--r);border:1.5px solid rgba(255,255,255,.9);background:rgba(255,255,255,.72);
@@ -170,7 +171,52 @@ code{font-family:var(--mono);font-size:.86em;background:rgba(16,32,26,.07);paddi
 }
 @media (max-width:400px){.ctas{flex-direction:column}.ctas .btn{flex:none;width:100%}}
 @media (max-width:360px){.top .btn{display:none}}  /* the hero's button is right below */
-@media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important;scroll-behavior:auto!important}}
+
+/* motion: one load sequence, a floating object, reveals on scroll, chat messages that arrive */
+@keyframes up{from{translate:0 105%}}
+@keyframes rise{from{opacity:0;translate:0 22px;filter:blur(6px)}}
+@keyframes drop{from{opacity:0;translate:0 -14px}}
+@keyframes object-in{from{opacity:0;scale:.82;rotate:-28deg;filter:blur(8px)}}
+@keyframes float{50%{translate:0 -16px}}
+@keyframes pop{from{opacity:0;scale:.85;translate:0 10px}}
+@keyframes fade{from{opacity:0;translate:0 12px}}
+@keyframes drift{to{transform:translate3d(6vw,4vh,0) scale(1.15)}}
+@keyframes ping{75%,to{scale:2.6;opacity:0}}
+@keyframes shine{from{translate:-120% 0}to{translate:220% 0}}
+body::before{content:"";position:fixed;inset:-20vh -20vw;z-index:-1;pointer-events:none;
+  background:radial-gradient(30% 35% at 25% 30%,rgba(255,255,255,.55),transparent 70%),
+    radial-gradient(28% 32% at 75% 70%,rgba(120,228,175,.45),transparent 70%);
+  animation:drift 18s ease-in-out infinite alternate}
+.top{animation:drop .8s cubic-bezier(.2,.8,.2,1) both}
+.line{display:block;overflow:hidden;padding-bottom:.06em;margin-bottom:-.06em}
+.line>span{display:block;animation:up 1s cubic-bezier(.2,.85,.2,1) both}
+.line+.line>span{animation-delay:.12s}
+.lead{animation:rise .9s cubic-bezier(.2,.8,.2,1) .35s both}
+.ctas{animation:rise .9s cubic-bezier(.2,.8,.2,1) .5s both}
+.object img{animation:object-in 1.6s cubic-bezier(.16,.84,.24,1) .1s both,float 7s ease-in-out 1.7s infinite}
+.btn.primary{position:relative;overflow:hidden;isolation:isolate}
+.btn.primary::after{content:"";position:absolute;inset:0;z-index:-1;width:45%;
+  background:linear-gradient(100deg,transparent,rgba(255,255,255,.22),transparent);translate:-120% 0}
+.btn.primary:hover::after{animation:shine .8s ease}
+.links a{background:linear-gradient(currentColor,currentColor) 0 100%/0 1.5px no-repeat;padding-bottom:3px;transition:background-size .3s ease,color .2s}
+.links a:hover{background-size:100% 1.5px}
+.panel{animation:fade .5s ease both}
+.shot>*{animation:pop .45s cubic-bezier(.2,.9,.3,1.25) both}
+.shot>:nth-child(2){animation-delay:.45s}
+.text{animation:fade .6s ease .1s both}
+.live{position:relative;display:inline-flex;align-items:center;gap:7px}
+.live::before{content:"";width:7px;height:7px;border-radius:50%;background:var(--green);box-shadow:0 0 0 0 var(--green)}
+.live::after{content:"";position:absolute;left:0;top:50%;margin-top:-3.5px;width:7px;height:7px;border-radius:50%;background:var(--green);animation:ping 1.8s cubic-bezier(0,0,.2,1) infinite}
+.files li{transition:background .2s}.files li:hover{background:#f1fbf6}
+.box,.band{transition:translate .3s ease,box-shadow .3s ease}
+.box:hover{translate:0 -4px;box-shadow:0 30px 50px -34px rgba(6,74,43,.55)}
+@supports (animation-timeline:view()){
+  @keyframes reveal{from{opacity:0;translate:0 70px;scale:.97}}
+  @keyframes turn{to{rotate:40deg}}
+  .card,.band,.cols>.box{animation:reveal linear both;animation-timeline:view();animation-range:entry 0% cover 28%}
+  .object{animation:turn linear both;animation-timeline:scroll(root);animation-range:0 100vh}
+}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{transition:none!important;animation:none!important;scroll-behavior:auto!important}}
 """
 
 _FOLDER = ('<svg width="20" height="16" viewBox="0 0 20 16" aria-hidden="true"><path d="M1 3a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8'
@@ -306,9 +352,9 @@ async def home():
             f'<a class="btn" href="{bot}">Start on Telegram{_ARROW}</a></div>') if bot else ""
     hero = f"""
 <section class="hero">
-  <img class="object" src="/static/hero.webp" width="1100" height="1086" alt="" fetchpriority="high">
+  <div class="object"><img src="/static/hero.webp" width="1100" height="1086" alt="" fetchpriority="high"></div>
   <div class="hero-copy">
-    <h1>Your Documents,<br>One Message Away</h1>
+    <h1><span class="line"><span>Your Documents,</span></span><span class="line"><span>One Message Away</span></span></h1>
     <p class="lead">Forward bills, IDs and tickets to a chat bot. Filed in your own Google Drive, sent back the moment you ask.</p>
     <div class="ctas">{start}</div>
   </div>
@@ -331,7 +377,7 @@ async def home():
     <div class="box"><h3>Google Drive › DocVault</h3><ul class="files">
       <li>{_FOLDER}<span>Bills</span><em>12 files</em></li>
       <li class="in">{_FOLDER}<span>Electricity</span><em>5 files</em></li>
-      <li class="new in">{_FILE}<span>2026-11 Electricity Bill - TSSPDCL.pdf</span><em>just now</em></li>
+      <li class="new in">{_FILE}<span>2026-11 Electricity Bill - TSSPDCL.pdf</span><em class="live">just now</em></li>
       <li>{_FOLDER}<span>IDs</span><em>4 files</em></li>
       <li>{_FOLDER}<span>Travel</span><em>9 files</em></li>
       <li>{_FILE}<span>Passport.pdf</span><em>Mar 2026</em></li></ul></div>
