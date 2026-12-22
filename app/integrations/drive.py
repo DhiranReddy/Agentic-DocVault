@@ -1,13 +1,14 @@
 import asyncio
 import json
+import re
 import secrets
 import time
 
 import httpx
 
-from app import auth
-from app.config import settings
-from app.db import pool
+from app.services import auth
+from app.core.config import settings
+from app.database import pool
 
 TOKEN_URL = "https://oauth2.googleapis.com/token"
 FILES = "https://www.googleapis.com/drive/v3/files"
@@ -101,6 +102,87 @@ async def upload(user_id: int, name: str, data: bytes, mime: str) -> str:
         r = await _upload_into(user_id, await ensure_folder(user_id), name, data, mime)
     r.raise_for_status()
     return r.json()["id"]
+
+
+def clean_location(location: str) -> str:
+    """Normalize a chat-provided folder path to safe nested folder names."""
+    parts = []
+    for raw in re.split(r"[/\\\\]+", location or ""):
+        name = re.sub(r'[<>:"|?*\x00-\x1f]', "", raw).strip().strip(".")
+        if name:
+            parts.append(name[:100])
+    return "/".join(parts)
+
+
+async def ensure_location(user_id: int, location: str) -> tuple[str, str]:
+    """Return (normalized location, destination folder id), creating folders as needed."""
+    normalized = clean_location(location)
+    parent = await ensure_folder(user_id)
+    if not normalized:
+        return "", parent
+    for name in normalized.split("/"):
+        escaped = name.replace("\\", "\\\\").replace("'", "\\'")
+        r = await _request(
+            user_id, "GET", FILES,
+            params={"q": f"'{parent}' in parents and name='{escaped}' and "
+                           "mimeType='application/vnd.google-apps.folder' and trashed=false",
+                    "fields": "files(id)", "pageSize": 1},
+        )
+        r.raise_for_status()
+        files = r.json().get("files") or []
+        if files:
+            parent = files[0]["id"]
+            continue
+        r = await _request(
+            user_id, "POST", FILES,
+            params={"fields": "id"},
+            json={"name": name, "mimeType": "application/vnd.google-apps.folder", "parents": [parent]},
+        )
+        r.raise_for_status()
+        parent = r.json()["id"]
+    return normalized, parent
+
+
+async def upload_to_location(user_id: int, location: str, name: str, data: bytes, mime: str) -> tuple[str, str, str]:
+    normalized, folder = await ensure_location(user_id, location)
+    r = await _upload_into(user_id, folder, name, data, mime)
+    r.raise_for_status()
+    return r.json()["id"], normalized, folder
+
+
+async def move_file(user_id: int, file_id: str, location: str) -> str:
+    normalized, destination = await ensure_location(user_id, location)
+    metadata = _check(await _request(
+        user_id, "GET", f"{FILES}/{file_id}", params={"fields": "parents"}), file_id).json()
+    old_parents = ",".join(metadata.get("parents") or [])
+    r = await _request(
+        user_id, "PATCH", f"{FILES}/{file_id}",
+        params={"addParents": destination, "removeParents": old_parents, "fields": "id"},
+    )
+    _check(r, file_id)
+    return normalized
+
+
+async def share_file(
+    user_id: int, file_id: str, email: str, role: str = "reader", message: str = "",
+) -> str:
+    if role not in {"reader", "commenter"}:
+        raise ValueError("role must be reader or commenter")
+    r = await _request(
+        user_id, "GET", f"{FILES}/{file_id}",
+        params={"fields": "webViewLink"},
+    )
+    link = _check(r, file_id).json().get("webViewLink") or f"https://drive.google.com/file/d/{file_id}/view"
+    params = {"sendNotificationEmail": "true", "fields": "id"}
+    if message:
+        params["emailMessage"] = message
+    r = await _request(
+        user_id, "POST", f"{FILES}/{file_id}/permissions",
+        params=params,
+        json={"type": "user", "role": role, "emailAddress": email},
+    )
+    _check(r, file_id)
+    return link
 
 
 def _check(r, file_id: str):

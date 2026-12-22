@@ -3,7 +3,8 @@ import base64
 import httpx
 import pytest
 
-from app import main, saving
+from app import main
+from app.services import saving
 from app.channels import Incoming
 from tests.fakes import FakeChat
 
@@ -14,7 +15,6 @@ AUTH = {"Authorization": "Basic " + base64.b64encode(b"postmark:pmsecret").decod
 async def user(db):
     uid = await db.fetchval("insert into users(google_sub) values('g') returning id")
     await db.execute("insert into chat_identities(channel, external_id, user_id) values('telegram','42',$1)", uid)
-    main._hits.clear()
     return uid
 
 

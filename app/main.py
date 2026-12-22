@@ -1,27 +1,31 @@
+import asyncio
 import base64
+import dataclasses
 import hashlib
 import hmac
 import logging
 import secrets
 import time
-from collections import deque
 from contextlib import asynccontextmanager
 from datetime import date
 
 from fastapi import BackgroundTasks, FastAPI, Header, Query, Request, Response
 from fastapi.responses import PlainTextResponse
 
-from app import agent, alerts, auth, db, drive, importer, reminders, saving
+from app import pages
+from app.services import agent, auth, delivery, importer, jobs, reminders, saving
+from app.integrations import alerts, drive
+from app import database as db
 from app.channels import Chat, Incoming, email, telegram, whatsapp
-from app.config import settings
+from app.core.config import missing_settings, settings
+from app.core.logging import configure_logging, event
+from app.core.security_headers import SecureFastAPI
 
-logging.basicConfig(level=logging.INFO)
-# httpx logs full URLs at INFO, and Telegram API URLs contain the bot token
-logging.getLogger("httpx").setLevel(logging.WARNING)
-logging.getLogger().addHandler(alerts.AdminAlertHandler())
+configure_logging(settings.log_level, alerts.AdminAlertHandler())
 log = logging.getLogger(__name__)
 
-RATE_LIMIT, RATE_WINDOW = 30, 60.0
+RATE_LIMIT = 30  # messages per minute
+JOB_RECOVERY_INTERVAL = 60.0
 
 WELCOME = ("Hi! I'm DocVault. I save your documents to your own Google Drive and find them for you later. "
            "I keep each doc's name, summary and text so I can search it; the files stay in your Drive. "
@@ -30,6 +34,9 @@ CONNECTED = "Connected! Forward me any document to save it, or ask me for one yo
 UNSUPPORTED = "I can save documents and photos. Send it as a file or a photo, or ask me for a document."
 REMINDERS_OFF = "Okay, no more reminders. Send /reminders on to turn them back on."
 REMINDERS_ON = "Reminders are on: I'll message you 30, 7 and 1 days before a document expires or a bill is due."
+DELETE_ASK = ("This deletes everything DocVault stored about you (names, summaries, search index, bundles, "
+              "reminders) and disconnects your Google Drive. Your files stay in your Drive. "
+              "To go ahead, send /deleteaccount confirm")
 UNLINKED_LIMIT = 5  # replies per minute to a chat that hasn't connected yet
 
 CHATS: dict[str, type] = {"telegram": telegram.TelegramChat, "whatsapp": whatsapp.WhatsAppChat}
@@ -39,21 +46,30 @@ def chat_for(channel: str, external_id: str) -> Chat:
     return CHATS[channel](external_id)
 
 
-# ponytail: per-process rate limit; move to Postgres/Redis if you run more than one instance
-_hits: dict[object, deque] = {}
-
-
-def _rate_limited(key: object, limit: int = RATE_LIMIT) -> bool:
-    now, q = time.monotonic(), _hits.setdefault(key, deque())
-    while q and q[0] <= now - RATE_WINDOW:
-        q.popleft()
-    if len(q) >= limit:
-        return True
-    q.append(now)
-    return False
+async def _rate_limited(key: str, limit: int = RATE_LIMIT) -> bool:
+    """Shared by all app instances: fixed one-minute windows in Postgres."""
+    hits = await db.pool().fetchval(
+        "insert into rate_limits(key, window_start, hits) values($1, now(), 1) "
+        "on conflict(key) do update set "
+        "window_start = case when rate_limits.window_start <= now() - interval '1 minute' "
+        "then now() else rate_limits.window_start end, "
+        "hits = case when rate_limits.window_start <= now() - interval '1 minute' "
+        "then 1 else rate_limits.hits + 1 end "
+        "returning hits", key)
+    return hits > limit
 
 
 async def handle(msg: Incoming, chat: Chat) -> None:
+    started = time.monotonic()
+    try:
+        await _handle(msg, chat)
+    finally:
+        event(log, logging.INFO, "chat_message_handled", channel=msg.channel,
+              outcome="file" if msg.file_ref else "text",
+              duration_ms=round((time.monotonic() - started) * 1000, 2))
+
+
+async def _handle(msg: Incoming, chat: Chat) -> None:
     try:
         if msg.text and (m := auth.LINK_RE.match(msg.text.strip())):
             user_id = await auth.redeem_link_code(m.group(1))
@@ -66,14 +82,21 @@ async def handle(msg: Incoming, chat: Chat) -> None:
             return
         user_id = await auth.user_for_identity(msg.channel, msg.external_id)
         if user_id is None:
-            if _rate_limited((msg.channel, msg.external_id), UNLINKED_LIMIT):
+            if await _rate_limited(f"chat:{msg.channel}:{msg.external_id}", UNLINKED_LIMIT):
+                event(log, logging.WARNING, "chat_rate_limited", channel=msg.channel)
                 return  # don't answer spam from strangers
             welcome = WELCOME.format(link=await auth.create_link(msg.channel, msg.external_id))
             await chat.send_text(welcome + (" Then send your document again." if msg.file_ref else ""))
             return
-        if _rate_limited(user_id):
+        if await _rate_limited(f"user:{user_id}"):
+            event(log, logging.WARNING, "chat_rate_limited", channel=msg.channel)
             await chat.send_text("Slow down a little, try again in a minute.")
             return
+        if msg.file_ref or (msg.text or "").strip().startswith("/"):
+            pending_reply = await delivery.reply(user_id, msg.channel, msg.external_id, msg.text or "")
+            if pending_reply:
+                await chat.send_text(pending_reply)
+                return
         if msg.file_ref:
             if (msg.file_size or 0) > saving.MAX_FILE_BYTES:
                 await chat.send_text(saving.TOO_BIG)
@@ -110,15 +133,20 @@ async def handle(msg: Incoming, chat: Chat) -> None:
                                  "Anyone with this address can add files to your vault; send /email new for a new one.")
             return
         if text == "/deleteaccount":
+            await chat.send_text(DELETE_ASK)
+            return
+        if text == "/deleteaccount confirm":
             await auth.delete_account(user_id)
             await chat.send_text("Done. Your DocVault account is deleted; your files are still in your Drive.")
             return
-        await chat.send_text(await agent.run_agent(user_id, text, chat))
+        await chat.send_text(await agent.run_agent(
+            user_id, text, chat, channel=msg.channel, external_id=msg.external_id))
     except drive.DriveAuthError:
+        event(log, logging.WARNING, "drive_reconnect_required", channel=msg.channel)
         link = await auth.create_link(msg.channel, msg.external_id)
         await chat.send_text(f"Your Drive got disconnected, reconnect here: {link}")
     except Exception:
-        log.exception("handling %s update %s failed", msg.channel, msg.update_id)
+        event(log, logging.ERROR, "chat_processing_failed", channel=msg.channel, exc_info=True)
         await chat.send_text("Something went wrong on my side, please try again in a bit.")
 
 
@@ -129,20 +157,66 @@ async def _first_time(msg: Incoming) -> bool:
         msg.channel, msg.update_id) is not None
 
 
+async def _start_job(background: BackgroundTasks, kind: str, payload: dict, user_id: int | None = None) -> None:
+    job_id = await jobs.enqueue(kind, payload, user_id)
+    background.add_task(jobs.run, job_id, kind, payload, _run_job)
+
+
+async def _run_job(kind: str, payload: dict) -> None:
+    if kind == "chat":
+        msg = Incoming(**payload)
+        await handle(msg, chat_for(msg.channel, msg.external_id))
+    elif kind == "email":
+        await handle_email(payload["user_id"], payload["email"])
+    elif kind == "import":
+        await importer.import_files(payload["user_id"], payload["ids"],
+                                    chat_for(payload["channel"], payload["external_id"]))
+
+
 async def _dispatch(msg: Incoming | None, background: BackgroundTasks) -> None:
-    if msg and await _first_time(msg):
-        background.add_task(handle, msg, chat_for(msg.channel, msg.external_id))
+    if msg:
+        if await _first_time(msg):
+            event(log, logging.INFO, "chat_update_received", channel=msg.channel)
+            await _start_job(background, "chat", dataclasses.asdict(msg))
+        else:
+            event(log, logging.DEBUG, "duplicate_update_ignored", channel=msg.channel)
+
+
+async def _recover_jobs_forever() -> None:
+    while True:
+        try:
+            await jobs.recover(_run_job)
+        except Exception:
+            event(log, logging.ERROR, "job_recovery_failed", exc_info=True)
+        await asyncio.sleep(JOB_RECOVERY_INTERVAL)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    await db.init_pool(settings.database_url)
-    yield
-    await db.pool().close()
+    missing = missing_settings(settings)
+    for name in missing:
+        # the setting's name is safe to log; its value never is
+        event(log, logging.CRITICAL if name == "database_url" else logging.WARNING, "setting_missing", reason=name)
+    if "database_url" in missing:
+        raise RuntimeError("DATABASE_URL is not set; see the Configuration section of README.md")
+    try:
+        await db.init_pool(settings.database_url)
+    except Exception:
+        event(log, logging.CRITICAL, "database_startup_failed", exc_info=True)
+        raise
+    recovery = asyncio.create_task(_recover_jobs_forever())
+    event(log, logging.INFO, "application_started")
+    try:
+        yield
+    finally:
+        recovery.cancel()
+        await db.pool().close()
+        event(log, logging.INFO, "application_stopped")
 
 
-app = FastAPI(lifespan=lifespan)
+app = SecureFastAPI(lifespan=lifespan)
 app.include_router(auth.router)
+app.include_router(pages.router)
 
 
 @app.get("/healthz")
@@ -155,6 +229,7 @@ async def telegram_webhook(request: Request, background: BackgroundTasks,
                            x_telegram_bot_api_secret_token: str | None = Header(None)):
     secret = settings.telegram_webhook_secret
     if not secret or not secrets.compare_digest(x_telegram_bot_api_secret_token or "", secret):
+        event(log, logging.WARNING, "webhook_auth_rejected", channel="telegram")
         return Response(status_code=403)
     await _dispatch(telegram.parse(await request.json()), background)
     return {"ok": True}
@@ -166,6 +241,7 @@ async def whatsapp_verify(mode: str = Query("", alias="hub.mode"), token: str = 
     expected = settings.whatsapp_verify_token
     if mode == "subscribe" and expected and secrets.compare_digest(token, expected):
         return PlainTextResponse(challenge)
+    event(log, logging.WARNING, "webhook_auth_rejected", channel="whatsapp")
     return Response(status_code=403)
 
 
@@ -176,6 +252,7 @@ async def whatsapp_webhook(request: Request, background: BackgroundTasks,
     secret = settings.whatsapp_app_secret
     expected = "sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
     if not secret or not secrets.compare_digest(x_hub_signature_256 or "", expected):
+        event(log, logging.WARNING, "webhook_auth_rejected", channel="whatsapp")
         return Response(status_code=403)
     for msg in whatsapp.parse(await request.json()):
         await _dispatch(msg, background)
@@ -222,7 +299,7 @@ async def handle_email(user_id: int, payload: dict) -> None:
                 continue
             await saving.save_incoming_file(user_id, msg, chat)
     except Exception:
-        log.exception("email for user %s failed", user_id)
+        event(log, logging.ERROR, "inbound_email_processing_failed", channel="email", exc_info=True)
         await reply_to.send_text("Something went wrong saving your email's attachments, please try again.")
 
 
@@ -230,12 +307,15 @@ async def handle_email(user_id: int, payload: dict) -> None:
 async def email_webhook(request: Request, background: BackgroundTasks, authorization: str | None = Header(None)):
     """Postmark inbound webhook. Set its URL as https://postmark:<POSTMARK_WEBHOOK_SECRET>@<host>/webhooks/email"""
     if not _basic_auth_ok(authorization):
+        event(log, logging.WARNING, "webhook_auth_rejected", channel="email")
         return Response(status_code=403)
     payload = await request.json()
     user_id = await db.pool().fetchval(
         "select id from users where email_code=$1", (payload.get("MailboxHash") or "").lower())
     if user_id is not None and await _first_time(Incoming("email", "", str(payload.get("MessageID")))):
-        background.add_task(handle_email, user_id, payload)
+        # keep only what handle_email needs; the job row is deleted once it's processed
+        kept = {k: payload.get(k) for k in ("MessageID", "Subject", "Attachments")}
+        await _start_job(background, "email", {"user_id": user_id, "email": kept}, user_id)
     return {"ok": True}
 
 
@@ -252,5 +332,7 @@ async def import_done(request: Request, background: BackgroundTasks):
     ident = user_id and await auth.latest_identity(user_id)
     if not ident:
         return Response(status_code=400)
-    background.add_task(importer.import_files, user_id, ids, chat_for(*ident))
+    channel, external_id = ident
+    await _start_job(background, "import",
+                     {"user_id": user_id, "ids": ids, "channel": channel, "external_id": external_id}, user_id)
     return {"ok": True}

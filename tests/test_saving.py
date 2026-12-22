@@ -3,9 +3,10 @@ from datetime import date
 import httpx
 import pytest
 
-from app import drive, extract, saving
+from app.services import extract, filing, saving
+from app.integrations import drive
 from app.channels import Incoming
-from app.extract import DocMeta
+from app.services.extract import DocMeta
 from tests.fakes import FakeChat
 
 META = DocMeta("Electricity Bill", "bill", date(2026, 12, 5), "TSSPDCL", "Dec bill", "power", date(2026, 12, 20))
@@ -18,7 +19,7 @@ async def user(db):
 
 @pytest.fixture
 def fake_drive(monkeypatch):
-    state = {"uploads": [], "trashed": [], "fail": None}
+    state = {"uploads": [], "locations": [], "trashed": [], "fail": None}
 
     async def upload(user_id, name, data, mime):
         if state["fail"]:
@@ -29,7 +30,13 @@ def fake_drive(monkeypatch):
     async def trash(user_id, file_id):
         state["trashed"].append(file_id)
 
+    async def upload_to_location(user_id, location, name, data, mime):
+        state["locations"].append(location)
+        file_id = await upload(user_id, name, data, mime)
+        return file_id, location, "folder-id"
+
     monkeypatch.setattr(drive, "upload", upload)
+    monkeypatch.setattr(drive, "upload_to_location", upload_to_location)
     monkeypatch.setattr(drive, "trash", trash)
     return state
 
@@ -38,7 +45,10 @@ def fake_drive(monkeypatch):
 def fake_describe(monkeypatch):
     async def describe(data, mime, filename, caption):
         return META, "units consumed"
+    async def choose_location(user_id, msg, meta, content):
+        return "Bills"
     monkeypatch.setattr(extract, "describe", describe)
+    monkeypatch.setattr(filing, "choose_location", choose_location)
 
 
 def _msg(name="bill.pdf", mime="application/pdf"):
@@ -53,7 +63,27 @@ async def test_saves_and_confirms_after_upload_and_insert(db, user, fake_drive, 
     assert row["content_text"] == "units consumed" and row["source_channel"] == "telegram"
     assert row["expires_on"] == date(2026, 12, 20)
     assert fake_drive["uploads"] == ["2026-12 Electricity Bill - TSSPDCL.pdf"]
-    assert chat.texts[-1] == "Saved: Electricity Bill"
+    assert fake_drive["locations"] == ["Bills"]
+    assert chat.texts[-1] == "Saved: Electricity Bill\nFolder: DocVault/Bills"
+
+
+async def test_saves_into_requested_location(db, user, fake_describe, monkeypatch):
+    state = {}
+
+    async def upload_to_location(user_id, location, name, data, mime):
+        state.update(location=location, name=name)
+        return "drv-location", location, "folder-location"
+
+    async def download(ref):
+        return b"%PDF-bill"
+
+    monkeypatch.setattr(drive, "upload_to_location", upload_to_location)
+    chat = FakeChat({"F": b"%PDF-bill"})
+    await saving.save_incoming_file(user, _msg(), chat, location="Taxes/2026")
+    row = await db.fetchrow("select location, drive_folder_id from documents")
+    assert row["location"] == "Taxes/2026"
+    assert row["drive_folder_id"] == "folder-location"
+    assert state["location"] == "Taxes/2026"
 
 
 async def test_duplicate_hash_not_uploaded(db, user, fake_drive, fake_describe):
@@ -65,7 +95,7 @@ async def test_duplicate_hash_not_uploaded(db, user, fake_drive, fake_describe):
 
 
 async def test_concurrent_duplicate_insert_reports_already_saved(db, user, fake_drive, fake_describe, monkeypatch):
-    from app import docs
+    from app.services import docs
     chat = FakeChat({"F": b"%PDF-bill"})
     await saving.save_incoming_file(user, _msg(), chat)
     real_find = docs.find_by_hash
@@ -100,17 +130,17 @@ async def test_upload_failure_never_says_saved(db, user, fake_drive, fake_descri
 
 
 async def test_unknown_type_saved_with_filename_only(db, user, fake_drive, monkeypatch):
-    from app import llm
+    from app.integrations import llm
 
     async def boom(*a, **k):
         raise AssertionError("LLM must not be called")
     monkeypatch.setattr(llm, "json_call", boom)
     chat = FakeChat({"F": b"PK\x03\x04docx"})
-    await saving.save_incoming_file(user, _msg("Rent Agreement.docx", "application/msword"), chat)
+    await saving.save_incoming_file(user, _msg("Rent Agreement.docx", "application/msword"), chat, location="")
     row = await db.fetchrow("select title, doc_type from documents")
     assert (row["title"], row["doc_type"]) == ("Rent Agreement", "other")
     assert fake_drive["uploads"][0].endswith(" Rent Agreement.docx")
-    assert chat.texts[-1] == "Saved: Rent Agreement"
+    assert chat.texts[-1] == "Saved: Rent Agreement\nFolder: DocVault"
 
 
 async def test_file_over_limit_after_download_refused(db, user, fake_drive, fake_describe, monkeypatch):
@@ -122,7 +152,7 @@ async def test_file_over_limit_after_download_refused(db, user, fake_drive, fake
 
 
 async def test_race_cleanup_failure_still_says_already_saved(db, user, fake_drive, fake_describe, monkeypatch):
-    from app import docs
+    from app.services import docs
     chat = FakeChat({"F": b"%PDF-bill"})
     await saving.save_incoming_file(user, _msg(), chat)
 

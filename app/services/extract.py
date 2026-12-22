@@ -11,8 +11,9 @@ import pypdfium2 as pdfium
 from PIL import Image
 from pypdf import PdfReader
 
-from app import llm
-from app.config import settings
+from app.integrations import llm
+from app.core.config import settings
+from app.core.logging import event
 
 log = logging.getLogger(__name__)
 
@@ -62,13 +63,13 @@ def read_content(data: bytes, mime: str) -> tuple[str, list[bytes]]:
                 pages = [pdf[i].render(scale=1.5).to_pil() for i in range(min(len(pdf), MAX_PAGES_RENDERED))]
             return "", [_shrink(p) for p in pages]
         except Exception:
-            log.warning("unreadable PDF", exc_info=True)
+            event(log, logging.WARNING, "pdf_unreadable", exc_info=True)
             return "", []
     if mime in IMAGE_MIMES:
         try:
             return "", [_shrink(Image.open(io.BytesIO(data)))]
         except Exception:
-            log.warning("unreadable image", exc_info=True)
+            event(log, logging.WARNING, "image_unreadable", exc_info=True)
     return "", []
 
 
@@ -128,7 +129,7 @@ async def describe(data: bytes, mime: str, filename: str, caption: str | None) -
                        mask_ids(str(j.get("issuer") or "").strip()), mask_ids(str(j.get("summary") or "").strip()),
                        mask_ids(str(j.get("keywords") or "").strip()), _parse_date(j.get("expires_on")))
     except Exception:
-        log.warning("metadata extraction failed for %s", filename, exc_info=True)
+        event(log, logging.WARNING, "metadata_extraction_failed", exc_info=True)
         meta = _fallback(filename, caption)
     return meta, mask_ids(text[:STORED_TEXT_CHARS])
 

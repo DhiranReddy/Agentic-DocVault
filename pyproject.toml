@@ -1,7 +1,7 @@
 [project]
 name = "docvault"
 version = "0.1.0"
-description = "Add your description here"
+description = "Chat bot that files your documents in your own Google Drive and finds them on request"
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
@@ -9,10 +9,15 @@ dependencies = [
     "cryptography>=51.0.1",
     "fastapi>=0.165.2",
     "httpx>=0.29.0",
+    "jsonschema>=4.23.0",
+    "mcp>=2.3.0,<3",
     "openai>=3.66.0",
     "pillow>=13.0.0",
+    "pydantic>=2.14.4",
     "pypdf>=7.3.1",
     "pypdfium2>=5.15.2",
+    "python-dotenv>=1.2.4",
+    "pyyaml>=6.0.4",
     "uvicorn>=0.56.0",
 ]
 

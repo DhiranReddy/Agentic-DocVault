@@ -2,8 +2,10 @@
 import hashlib
 import logging
 
-from app import docs, drive, extract, saving
+from app.services import docs, extract, saving
+from app.integrations import drive
 from app.channels import Chat
+from app.core.logging import event
 
 log = logging.getLogger(__name__)
 
@@ -42,7 +44,7 @@ async def import_files(user_id: int, file_ids: list[str], chat: Chat) -> None:
             await chat.send_text("Your Drive got disconnected. Send /connect to reconnect, then /import again.")
             return
         except Exception:
-            log.exception("importing %s failed", fid)
+            event(log, logging.ERROR, "document_import_failed", exc_info=True)
             failed.append(fid)
     if not imported and dup and not (native or too_big or failed):
         await chat.send_text("Nothing new to import: those files are already in your vault.")
@@ -59,4 +61,6 @@ async def import_files(user_id: int, file_ids: list[str], chat: Chat) -> None:
     text = f"Imported {_plural(len(imported), 'document')}" + (": " + ", ".join(imported) if imported else "") + "."
     if skipped:
         text += f" Skipped {native + len(too_big) + dup + len(failed)} ({'; '.join(skipped)})."
+    event(log, logging.INFO, "import_completed", document_count=len(imported),
+          count=native + len(too_big) + dup + len(failed))
     await chat.send_text(text)

@@ -1,15 +1,16 @@
 from dataclasses import dataclass
 from datetime import date
 
-from app.db import pool
+from app.database import pool
 
-_COLS = "id, drive_file_id, title, mime, doc_type, doc_date, issuer, summary, expires_on"
+_COLS = "id, drive_file_id, drive_folder_id, title, mime, doc_type, doc_date, issuer, summary, expires_on, location"
 
 
 @dataclass
 class DocRow:
     id: int
     drive_file_id: str
+    drive_folder_id: str | None
     title: str
     mime: str
     doc_type: str
@@ -17,6 +18,7 @@ class DocRow:
     issuer: str
     summary: str
     expires_on: date | None = None
+    location: str = ""
 
     def public(self) -> dict:
         return {
@@ -27,6 +29,7 @@ class DocRow:
             "issuer": self.issuer,
             "summary": self.summary,
             "expires_on": self.expires_on.isoformat() if self.expires_on else None,
+            "location": self.location,
         }
 
 
@@ -44,28 +47,31 @@ async def has_drive_file(user_id: int, drive_file_id: str) -> bool:
 
 
 async def insert_doc(user_id: int, *, drive_file_id, title, mime, size, sha256, doc_type, doc_date,
-                     issuer, summary, keywords, content_text, source_channel, expires_on=None) -> DocRow:
+                     issuer, summary, keywords, content_text, source_channel, expires_on=None,
+                     location="", drive_folder_id=None) -> DocRow:
     return _row(await pool().fetchrow(
         f"""insert into documents(user_id, drive_file_id, title, mime, size, sha256, doc_type, doc_date,
-                                  issuer, summary, keywords, content_text, source_channel, expires_on)
-            values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) returning {_COLS}""",
+                                  issuer, summary, keywords, content_text, source_channel, expires_on, location,
+                                  drive_folder_id)
+            values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) returning {_COLS}""",
         user_id, drive_file_id, title, mime, size, sha256, doc_type, doc_date,
-        issuer, summary, keywords, content_text, source_channel, expires_on))
+        issuer, summary, keywords, content_text, source_channel, expires_on, location, drive_folder_id))
 
 
 async def search_docs(user_id: int, query: str, doc_type: str | None = None, date_from: date | None = None,
-                      date_to: date | None = None, limit: int = 5) -> list[DocRow]:
+                      date_to: date | None = None, location: str | None = None, limit: int = 5) -> list[DocRow]:
     rows = await pool().fetch(
         f"""select {_COLS} from documents
             where user_id = $1
               and ($3::text is null or doc_type = $3)
               and ($4::date is null or doc_date >= $4)
               and ($5::date is null or doc_date <= $5)
+              and ($7::text is null or location ilike $7 || '%')
               and (search_tsv @@ websearch_to_tsquery('english', $2) or similarity(title, $2) > 0.3)
             order by ts_rank(search_tsv, websearch_to_tsquery('english', $2)) + similarity(title, $2)
                    + 0.1 / (1 + extract(epoch from now() - created_at) / 2592000) desc
             limit $6""",
-        user_id, query, doc_type, date_from, date_to, limit)
+        user_id, query, doc_type, date_from, date_to, limit, location)
     return [_row(r) for r in rows]
 
 
@@ -87,6 +93,12 @@ async def rename_doc(user_id: int, doc_id: int, title: str) -> None:
     await pool().execute("update documents set title=$3 where user_id=$1 and id=$2", user_id, doc_id, title)
 
 
+async def move_doc(user_id: int, doc_id: int, location: str, drive_folder_id: str) -> None:
+    await pool().execute(
+        "update documents set location=$3, drive_folder_id=$4 where user_id=$1 and id=$2",
+        user_id, doc_id, location, drive_folder_id)
+
+
 async def delete_doc(user_id: int, doc_id: int) -> None:
     await pool().execute("delete from documents where user_id=$1 and id=$2", user_id, doc_id)
 
@@ -100,6 +112,13 @@ async def recent_chat(user_id: int, limit: int = 10) -> list[tuple[str, str]]:
         "select role, content from (select id, role, content from chat_messages where user_id=$1 "
         "order by id desc limit $2) t order by id", user_id, limit)
     return [(r["role"], r["content"]) for r in rows]
+
+
+async def recent_locations(user_id: int, limit: int = 30) -> list[str]:
+    rows = await pool().fetch(
+        "select location from documents where user_id=$1 and location <> '' "
+        "group by location order by max(created_at) desc limit $2", user_id, limit)
+    return [r["location"] for r in rows]
 
 
 async def save_bundle(user_id: int, name: str, doc_ids: list[int]) -> list[str]:

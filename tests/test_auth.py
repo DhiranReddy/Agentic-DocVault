@@ -8,13 +8,14 @@ import pytest
 import respx
 from fastapi import FastAPI
 
-from app import auth
+from app.services import auth
 
 TOKEN_URL = "https://oauth2.googleapis.com/token"
 
 
 def _id_token(sub, email):
-    enc = lambda d: base64.urlsafe_b64encode(json.dumps(d).encode()).rstrip(b"=").decode()
+    def enc(d):
+        return base64.urlsafe_b64encode(json.dumps(d).encode()).rstrip(b"=").decode()
     return f"{enc({'alg': 'none'})}.{enc({'sub': sub, 'email': email})}.sig"
 
 
@@ -135,7 +136,7 @@ async def test_callback_bad_state_shows_error_and_links_nothing(db, client):
     token_route = respx.post(TOKEN_URL).respond(json={})
     r = await client.get("/auth/google/callback", params={"code": "c", "state": "bogus"})
     assert r.status_code == 400
-    assert "This link expired. Send /connect to the bot for a new one." in r.text
+    assert "This link has timed out." in r.text and "Send /connect to the bot for a new one." in r.text
     assert not token_route.called
     assert await db.fetchval("select count(*) from chat_identities") == 0
 

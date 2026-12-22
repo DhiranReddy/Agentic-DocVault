@@ -2,8 +2,9 @@ from datetime import date
 
 import pytest
 
-from app import extract, llm
-from app.extract import DocMeta
+from app.services import extract
+from app.integrations import llm
+from app.services.extract import DocMeta
 from tests.fakes import FakeLLM
 from tests.pdfs import image_pdf, png, text_pdf
 

@@ -68,6 +68,7 @@ Each channel is one small adapter with four functions: parse incoming → `{chan
 
 1. The webhook receives a file. Reply "Got it, saving…" right away, return 200, and continue in a FastAPI `BackgroundTasks` task.
    *(ponytail: a task in flight is lost if the process restarts; move to a real queue once that actually costs users docs.)*
+   *(2026-12-11: work is now stored in a Postgres `jobs` table before it runs and retried after a restart.)*
 2. Download from the channel. Compute sha256. If the user already has that hash, reply "Already saved as <name>" and stop.
 3. Extract:
    - PDF with a text layer → extract text with `pypdf`.
@@ -154,3 +155,25 @@ Built after v1, at the user's request. Two of these were v1 non-goals: answering
 - **Email in.** Postmark inbound. Per-user address `<inbox>+<code>@…` (rotate with `/email new`), basic-auth webhook, deduped on MessageID, inline images and signatures skipped, at most 10 attachments, confirmations sent to the user's latest chat.
 - **Drive import.** `/import` sends a link that re-runs Google sign-in (online access) and refuses a Google account other than the vault owner's. It then shows the Google Picker with an import-only code (separate `purpose`; it can't link a chat). Picked files are indexed in place: no upload. Google-native files, trashed files, files over 20 MB and duplicates are skipped.
 - **Bundles.** `save_bundle` (case-insensitive name, replaced on save; other users' doc IDs ignored), `send_bundle`, `list_bundles`. Deleting a doc removes it from its bundles.
+
+## Launch readiness (2026-12-11)
+
+- **Durable jobs.** Chat updates, inbound emails and Drive imports are inserted into `jobs` (leased for 10 minutes, renewed every minute while running) before running and deleted when done. A loop in the app retries expired leases every minute, up to 3 attempts. Delivery is at-least-once: a retried message may get a late or repeated reply. Handler exceptions are not retried, because handlers already tell the user.
+- **Shared rate limit.** The 30-per-minute user limit and 5-per-minute unlinked-chat limit use fixed one-minute windows in Postgres, so they hold across instances.
+- **Public pages.** `/`, `/privacy` and `/terms` (needed for Google brand verification). The privacy page lists only the providers that are configured and names the LLM host.
+- **Packaging.** GitHub Actions CI, and the image trusts forwarded headers only from `FORWARDED_ALLOW_IPS`.
+- **Measuring success.** Every handled message logs `chat_message_handled` with `duration_ms`; `scripts/check_success.py` reports p50/p95 reply time from logs and first-result search accuracy from labelled queries.
+
+## Filing, sharing and tools (2026-12-11)
+
+Built on 2026-12-11 and written down here afterwards.
+
+- **Folders.** After extraction, a second LLM call picks a folder under `DocVault/` (at most four levels; a folder the user names in the caption wins; existing folders preferred). Paths are validated, and a path containing an ID number is refused. **If no folder can be chosen, the file is saved in the `DocVault` root** and the reply says how to move it ("move <title> to Taxes/2026"). A save is never held back over a folder name; that would break "forward it once". `move_doc` moves a document later.
+- **Sending to other people.** `prepare_delivery` drafts an email (Postmark, attachments up to 7 MiB in total) or a Drive share (reader or commenter, one recipient). Code shows the exact draft; only a "yes" in the same chat within 15 minutes sends it. Before sending, each document is checked again to make sure it hasn't changed. This is the one path where a document leaves its owner, so the model can only draft; it can't send. This protects against the anti-goal of a doc reaching the wrong person.
+- **Pending confirmations live in Postgres** (`delivery_drafts`, `pending_deletes`), so a "yes" works whichever app instance receives it.
+- **Tools.** The agent's tools are declared once as an in-process MCP server (`app/services/mcp_tools.py`), which gives JSON schemas the model's arguments are validated against. It costs about 5 ms per message.
+- **Models (NVIDIA, as of 2026-12-11).** `LLM_MODEL=nvidia/nemotron-3.5-lightning-30b-a3b` (tool call in about 1 s). `LLM_VISION_MODEL=nvidia/nemotron-3.5-super-vl-120b-a12b`. `LLM_EXTRA_BODY={"chat_template_kwargs": {"enable_thinking": false}}` turns off thinking, which otherwise adds about 8 s to every call. `llama-3.3-70b` has been retired (HTTP 410).
+
+## Web pages (2026-12-11)
+
+One white, minimal layout (`app/pages.py`: `layout`, `card_page`, `problem`) for the home, privacy and terms pages, the sign-in finish page, the import page and every error page. It uses the Outfit font, one orange accent (#ff5a1f) and soft grey cards, and is responsive from 320 px phones up. The home page has a hero with a phone showing a real DocVault chat, five "I want to:" steps (tabs built from HTML radio inputs, no JavaScript), "Your Drive. Your files." and three cards. The finish page leads with one "Finish in Telegram" button; the one-time code sits behind "Button not working?" with a copy button. Fonts load from Google Fonts, and the privacy page says so.

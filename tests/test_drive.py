@@ -4,7 +4,8 @@ import httpx
 import pytest
 import respx
 
-from app import auth, drive
+from app.services import auth
+from app.integrations import drive
 
 TOKEN = "https://oauth2.googleapis.com/token"
 FILES = "https://www.googleapis.com/drive/v3/files"
@@ -138,3 +139,30 @@ async def test_file_gone_from_drive(db):
     with pytest.raises(drive.DriveFileGone):
         await drive.rename(u, "f1", "x.pdf")
     await drive.trash(u, "f1")  # already gone counts as trashed
+
+
+def test_clean_location_normalizes_nested_folder_path():
+    assert drive.clean_location(r"Taxes\2026/Reports") == "Taxes/2026/Reports"
+    assert drive.clean_location("  <Private>/../") == "Private"
+
+
+@respx.mock
+async def test_move_and_share_file(db):
+    u = await _user(db)
+    await db.execute("update users set drive_folder_id='root' where id=$1", u)
+    respx.post(TOKEN).respond(json={"access_token": "a", "expires_in": 3600})
+    respx.get(FILES).respond(json={"files": [{"id": "dest"}]})
+    move = respx.patch(f"{FILES}/f1").respond(json={"id": "f1"})
+    respx.get(f"{FILES}/f1").mock(side_effect=[
+        httpx.Response(200, json={"parents": ["old"]}),
+        httpx.Response(200, json={"webViewLink": "https://drive.google.com/file/d/f1/view"}),
+    ])
+    perm = respx.post(f"{FILES}/f1/permissions").respond(json={"id": "perm"})
+    await drive.move_file(u, "f1", "Taxes/2026")
+    link = await drive.share_file(u, "f1", "friend@example.com", "reader", "Please review.")
+    assert link == "https://drive.google.com/file/d/f1/view"
+    assert move.calls[0].request.url.params["addParents"] == "dest"
+    assert move.calls[0].request.url.params["removeParents"] == "old"
+    assert json.loads(perm.calls[0].request.content) == {
+        "type": "user", "role": "reader", "emailAddress": "friend@example.com"}
+    assert perm.calls[0].request.url.params["emailMessage"] == "Please review."

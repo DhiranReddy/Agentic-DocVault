@@ -7,9 +7,11 @@ import httpx
 import pytest
 import respx
 
-from app import auth, docs, drive, extract, importer, main
+from app.services import auth, docs, extract, importer
+from app.integrations import drive
+from app import main
 from app.channels import Incoming
-from app.extract import DocMeta
+from app.services.extract import DocMeta
 from tests.fakes import FakeChat
 
 TOKEN_URL = "https://oauth2.googleapis.com/token"
@@ -17,7 +19,8 @@ SCOPE = "openid email https://www.googleapis.com/auth/drive.file"
 
 
 def _id_token(sub):
-    enc = lambda d: base64.urlsafe_b64encode(json.dumps(d).encode()).rstrip(b"=").decode()
+    def enc(d):
+        return base64.urlsafe_b64encode(json.dumps(d).encode()).rstrip(b"=").decode()
     return f"{enc({'alg': 'none'})}.{enc({'sub': sub})}.sig"
 
 
@@ -25,7 +28,6 @@ def _id_token(sub):
 async def user(db):
     uid = await db.fetchval("insert into users(google_sub) values('owner') returning id")
     await db.execute("insert into chat_identities(channel, external_id, user_id) values('telegram','42',$1)", uid)
-    main._hits.clear()
     return uid
 
 
@@ -53,8 +55,13 @@ async def test_picker_page_for_owner_only(user, client, db):
         httpx.Response(200, json={"access_token": "AT-owner", "scope": SCOPE, "id_token": _id_token("owner")}),
         httpx.Response(200, json={"access_token": "AT-other", "scope": SCOPE, "id_token": _id_token("someone")})])
     t = parse_qs(urlparse(await _import_link()).query)["t"][0]
-    page = (await client.get("/auth/google/callback", params={"code": "c", "state": t})).text
+    response = await client.get("/auth/google/callback", params={"code": "c", "state": t})
+    page = response.text
     assert "AT-owner" in page and "gkey" in page and "123456" in page and "google.picker" in page
+    assert 'src="https://apis.google.com/js/api.js"' in page
+    policy = response.headers["content-security-policy"]
+    assert "script-src" not in policy and "default-src" not in policy
+    assert response.headers["referrer-policy"] == "strict-origin-when-cross-origin"
     code = re.search(r'const CODE = "([A-Za-z0-9_-]+)"', page).group(1)
     assert await auth.redeem_link_code(code) is None  # an import code can't link a chat
     # a leaked import link opened by someone else's Google account gets nothing

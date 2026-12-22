@@ -2,8 +2,10 @@ import httpx
 import pytest
 import respx
 
-from app import agent, auth, drive, main, saving
-from app.channels import Incoming, telegram
+from app.services import agent, auth, saving
+from app.integrations import drive
+from app import main
+from app.channels import Incoming, chunks, telegram
 from tests.fakes import FakeChat
 
 API = "https://api.telegram.org/botTT"
@@ -16,11 +18,6 @@ def _update(uid=1, chat_type="private", **message):
 @pytest.fixture
 def client():
     return httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://test")
-
-
-@pytest.fixture(autouse=True)
-def _reset_rate_limit():
-    main._hits.clear()
 
 
 @pytest.fixture
@@ -80,6 +77,14 @@ async def test_telegram_chat_send_and_download():
     assert b'filename="Bill.pdf"' in body and b"PDF" in body and b'name="chat_id"' in body
 
 
+
+def test_long_replies_are_split_under_the_message_limit():
+    text = "\n".join(f"{i}. Electricity Bill {i:04d}" for i in range(400))  # ~10k chars
+    parts = chunks(text)
+    assert len(parts) > 1 and all(len(p) <= 4096 for p in parts)
+    assert "\n".join(parts) == text  # split at line breaks, nothing lost
+    assert chunks("x" * 5000) == ["x" * 4096, "x" * 904] and chunks("hi") == ["hi"]
+
 # ---- webhook ----
 
 async def test_rejects_bad_secret(client, handled):
@@ -111,7 +116,7 @@ async def test_unlinked_user_gets_sign_in_link(db):
 
 
 async def test_text_goes_to_agent_and_reply_sent(linked_user, monkeypatch):
-    async def fake_agent(user_id, text, chat):
+    async def fake_agent(user_id, text, chat, **kwargs):
         return f"agent:{user_id}:{text}"
     monkeypatch.setattr(agent, "run_agent", fake_agent)
     chat = FakeChat()
@@ -122,7 +127,7 @@ async def test_text_goes_to_agent_and_reply_sent(linked_user, monkeypatch):
 async def test_file_saved_with_ack_first(linked_user, monkeypatch):
     saved = []
 
-    async def fake_save(user_id, msg, chat):
+    async def fake_save(user_id, msg, chat, location=""):
         saved.append(msg.file_ref)
         await chat.send_text("Saved: X")
     monkeypatch.setattr(saving, "save_incoming_file", fake_save)
@@ -142,7 +147,7 @@ async def test_oversized_file_refused(linked_user, monkeypatch):
 
 
 async def test_rate_limit_31st_message(linked_user, monkeypatch):
-    async def fake_agent(user_id, text, chat):
+    async def fake_agent(user_id, text, chat, **kwargs):
         return "ok"
     monkeypatch.setattr(agent, "run_agent", fake_agent)
     chat = FakeChat()
@@ -153,7 +158,7 @@ async def test_rate_limit_31st_message(linked_user, monkeypatch):
 
 
 async def test_drive_disconnected_during_fetch_sends_reconnect(linked_user, monkeypatch):
-    async def fake_agent(user_id, text, chat):
+    async def fake_agent(user_id, text, chat, **kwargs):
         raise drive.DriveAuthError("invalid_grant")
     monkeypatch.setattr(agent, "run_agent", fake_agent)
     chat = FakeChat()
@@ -162,7 +167,7 @@ async def test_drive_disconnected_during_fetch_sends_reconnect(linked_user, monk
 
 
 async def test_unexpected_error_gets_generic_reply(linked_user, monkeypatch):
-    async def fake_agent(user_id, text, chat):
+    async def fake_agent(user_id, text, chat, **kwargs):
         raise RuntimeError("llm down")
     monkeypatch.setattr(agent, "run_agent", fake_agent)
     chat = FakeChat()
@@ -178,6 +183,9 @@ async def test_delete_account(db, linked_user, monkeypatch):
     monkeypatch.setattr(auth, "delete_account", fake_delete)
     chat = FakeChat()
     await main.handle(_text("/deleteaccount"), chat)
+    assert deleted == [] and chat.texts == [main.DELETE_ASK]  # asks first
+    chat = FakeChat()
+    await main.handle(_text("/deleteaccount confirm"), chat)
     assert deleted == [linked_user]
     assert chat.texts == ["Done. Your DocVault account is deleted; your files are still in your Drive."]
 

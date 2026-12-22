@@ -3,8 +3,9 @@ from collections.abc import Callable
 from datetime import date
 
 from app.channels import Chat
-from app.config import settings
-from app.db import pool
+from app.core.config import settings
+from app.core.logging import event
+from app.database import pool
 
 log = logging.getLogger(__name__)
 
@@ -31,7 +32,7 @@ async def _deliver(user_id: int, text: str, chat_for: Callable[[str, str], Chat]
                 await chat_for(c["channel"], c["external_id"]).send_text(text)
             return True
         except Exception:
-            log.warning("reminder to %s %s failed", c["channel"], c["external_id"], exc_info=True)
+            event(log, logging.WARNING, "reminder_delivery_failed", channel=c["channel"], exc_info=True)
     return False
 
 
@@ -51,4 +52,5 @@ async def run(today: date, chat_for: Callable[[str, str], Chat]) -> int:
                 "insert into reminders_sent(doc_id, days_before) values($1,$2) on conflict do nothing",
                 [(r["id"], t) for t in THRESHOLDS if t >= threshold])
             sent += 1
+    event(log, logging.INFO, "reminders_completed", count=sent)
     return sent
