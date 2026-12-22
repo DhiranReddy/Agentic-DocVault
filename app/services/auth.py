@@ -242,7 +242,8 @@ function picked(data) {{
   fetch("/import/done", {{method: "POST", headers: {{"Content-Type": "application/json"}},
                           body: JSON.stringify({{code: CODE, ids}})}})
     .then(r => status(r.ok ? `Importing ${{ids.length}} file(s). I'll message you in the chat when it's done.`
-                            : "This page expired. Send /import to the bot for a new link."));
+                            : "This page expired. Send /import to the bot for a new link."))
+    .catch(() => status("Couldn't reach DocVault. Check your connection, then send /import to the bot to try again."));
 }}
 function status(t) {{ document.getElementById("status").textContent = t; }}
 function start() {{

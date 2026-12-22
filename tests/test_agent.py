@@ -209,6 +209,15 @@ async def test_yes_with_punctuation_confirms_delete(users, fake_drive, monkeypat
     assert await agent.run_agent(a, "Yes!", FakeChat()) == "Deleted Electricity Bill."
 
 
+async def test_no_cancels_a_pending_delete(users, fake_drive, monkeypatch):
+    a, _ = users
+    d = await _doc(a, "Electricity Bill", "x")
+    _llm(monkeypatch, [[("delete_doc", {"doc_id": d.id})]])
+    await agent.run_agent(a, "delete it", FakeChat())
+    assert await agent.run_agent(a, "no", FakeChat()) == "Okay, nothing was deleted."
+    assert await docs.get_doc(a, d.id)
+
+
 async def test_doc_removed_in_drive_is_dropped_from_vault(users, fake_drive, monkeypatch):
     a, _ = users
     d = await _doc(a, "Electricity Bill", "x")

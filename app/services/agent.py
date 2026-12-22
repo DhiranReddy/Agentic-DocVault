@@ -264,9 +264,12 @@ async def run_agent(user_id: int, text: str, chat: Chat, *,
     reply = await delivery.reply(user_id, channel, external_id, text) if channel and external_id else None
     if reply is None:
         pending = await _take_pending_delete(user_id)
-        if pending and text.strip().lower().strip(".!") in YES:
+        answer = text.strip().lower().strip(".!")
+        if pending and answer in YES:
             reply = await _confirmed_delete(user_id, pending)
-        elif text.strip().lower().strip(".!") in delivery.YES | delivery.NO:
+        elif pending and answer in delivery.NO:
+            reply = "Okay, nothing was deleted."
+        elif answer in delivery.YES | delivery.NO:
             reply = "There is no pending delivery in this chat."
         else:
             reply = await _converse(user_id, text, chat, channel, external_id)

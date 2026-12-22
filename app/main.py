@@ -34,6 +34,9 @@ CONNECTED = "Connected! Forward me any document to save it, or ask me for one yo
 UNSUPPORTED = "I can save documents and photos. Send it as a file or a photo, or ask me for a document."
 REMINDERS_OFF = "Okay, no more reminders. Send /reminders on to turn them back on."
 REMINDERS_ON = "Reminders are on: I'll message you 30, 7 and 1 days before a document expires or a bill is due."
+DELETE_ASK = ("This deletes everything DocVault stored about you (names, summaries, search index, bundles, "
+              "reminders) and disconnects your Google Drive. Your files stay in your Drive. "
+              "To go ahead, send /deleteaccount confirm")
 UNLINKED_LIMIT = 5  # replies per minute to a chat that hasn't connected yet
 
 CHATS: dict[str, type] = {"telegram": telegram.TelegramChat, "whatsapp": whatsapp.WhatsAppChat}
@@ -130,6 +133,9 @@ async def _handle(msg: Incoming, chat: Chat) -> None:
                                  "Anyone with this address can add files to your vault; send /email new for a new one.")
             return
         if text == "/deleteaccount":
+            await chat.send_text(DELETE_ASK)
+            return
+        if text == "/deleteaccount confirm":
             await auth.delete_account(user_id)
             await chat.send_text("Done. Your DocVault account is deleted; your files are still in your Drive.")
             return

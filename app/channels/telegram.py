@@ -1,6 +1,6 @@
 import httpx
 
-from app.channels import Incoming
+from app.channels import Incoming, chunks
 from app.core.config import settings
 
 API = "https://api.telegram.org"
@@ -34,7 +34,8 @@ class TelegramChat:
 
     async def send_text(self, text: str) -> None:
         async with httpx.AsyncClient(timeout=30) as c:
-            (await c.post(self._url("sendMessage"), json={"chat_id": self.chat_id, "text": text})).raise_for_status()
+            for part in chunks(text):
+                (await c.post(self._url("sendMessage"), json={"chat_id": self.chat_id, "text": part})).raise_for_status()
 
     async def send_file(self, name: str, data: bytes, mime: str) -> None:
         async with httpx.AsyncClient(timeout=120) as c:

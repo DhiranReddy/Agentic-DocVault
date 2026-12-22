@@ -5,7 +5,7 @@ import respx
 from app.services import agent, auth, saving
 from app.integrations import drive
 from app import main
-from app.channels import Incoming, telegram
+from app.channels import Incoming, chunks, telegram
 from tests.fakes import FakeChat
 
 API = "https://api.telegram.org/botTT"
@@ -76,6 +76,14 @@ async def test_telegram_chat_send_and_download():
     body = sd.calls[0].request.content
     assert b'filename="Bill.pdf"' in body and b"PDF" in body and b'name="chat_id"' in body
 
+
+
+def test_long_replies_are_split_under_the_message_limit():
+    text = "\n".join(f"{i}. Electricity Bill {i:04d}" for i in range(400))  # ~10k chars
+    parts = chunks(text)
+    assert len(parts) > 1 and all(len(p) <= 4096 for p in parts)
+    assert "\n".join(parts) == text  # split at line breaks, nothing lost
+    assert chunks("x" * 5000) == ["x" * 4096, "x" * 904] and chunks("hi") == ["hi"]
 
 # ---- webhook ----
 
@@ -175,6 +183,9 @@ async def test_delete_account(db, linked_user, monkeypatch):
     monkeypatch.setattr(auth, "delete_account", fake_delete)
     chat = FakeChat()
     await main.handle(_text("/deleteaccount"), chat)
+    assert deleted == [] and chat.texts == [main.DELETE_ASK]  # asks first
+    chat = FakeChat()
+    await main.handle(_text("/deleteaccount confirm"), chat)
     assert deleted == [linked_user]
     assert chat.texts == ["Done. Your DocVault account is deleted; your files are still in your Drive."]
 

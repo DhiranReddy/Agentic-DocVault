@@ -1,6 +1,6 @@
 import httpx
 
-from app.channels import Incoming
+from app.channels import Incoming, chunks
 from app.core.config import settings
 
 # ponytail: pinned Graph API version; Meta retires versions about 2 years after release, bump it then
@@ -44,7 +44,8 @@ class WhatsAppChat:
 
     async def send_text(self, text: str) -> None:
         async with httpx.AsyncClient(timeout=30) as c:
-            await self._send(c, {"type": "text", "text": {"body": text}})
+            for part in chunks(text):
+                await self._send(c, {"type": "text", "text": {"body": part}})
 
     async def send_file(self, name: str, data: bytes, mime: str) -> None:
         async with httpx.AsyncClient(timeout=120) as c:

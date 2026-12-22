@@ -184,7 +184,7 @@ Check that `http://localhost:8000/healthz` returns `{"ok": true}`.
    documents.
 3. Forward a PDF bill and a phone photo of a document. The bot tells you where each one was saved.
 4. Ask "electricity bill" and the file comes back. Try "rename it to Power Bill", then "delete it" and reply "yes".
-5. `/deleteaccount` removes everything DocVault stored. Your Drive files stay.
+5. `/deleteaccount`, then `/deleteaccount confirm`, removes everything DocVault stored. Your Drive files stay.
 
 ## Configuration
 
@@ -290,7 +290,7 @@ uv run python -c "import secrets; print(secrets.token_urlsafe(32))"
 | `/email`, `/email new` | your personal forwarding address (or a new one) |
 | `/reminders off`, `/reminders on` | expiry and due-date reminders, 30, 7 and 1 days before |
 | `/connect` | a fresh link to (re)connect Google Drive |
-| `/deleteaccount` | removes everything DocVault stored; your Drive files stay |
+| `/deleteaccount` | asks to confirm, then `/deleteaccount confirm` removes everything DocVault stored; your Drive files stay |
 
 To show these in Telegram's menu, register them with BotFather (`/setcommands`).
 
